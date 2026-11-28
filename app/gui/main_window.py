@@ -2441,7 +2441,10 @@ class MainWindow(FluentWindow):
         if warn is not None:
             mic = s.get("recognition", "mic_device") or ""
             out = s.get("tts", "output_device") or ""
-            if out and mic and out == mic:
+            enabled = bool(s.get("tts", "enabled"))
+            if not enabled:
+                warn.hide()  # 没开语音输出时不必为设备路由报警
+            elif out and mic and out == mic:
                 warn.setStyleSheet(self._BANNER_RED)
                 warn._mb_icon.setIcon(FluentIcon.MESSAGE)
                 warn._mb_title.setText(tr("输出设备与录音设备相同"))
