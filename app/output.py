@@ -66,7 +66,11 @@ class ClipboardSender:
 
 
 class OutputManager:
-    """按设置把文本发出去。mode: osc / keyboard(剪贴板模式, 双发已废弃, 未知值兜底 OSC)"""
+    """按设置把文本发出去。mode: osc / keyboard(剪贴板模式, 双发已废弃, 未知值兜底 OSC)
+
+    tts.enabled 打开时, 最终文本改走语音合成(OutputManager.tts 由 controller 注入),
+    不发 OSC / 剪贴板; TTS 没配好则自动回退文字输出, 保证消息不丢。
+    """
 
     def __init__(self, settings):
         self.settings = settings
@@ -77,7 +81,30 @@ class OutputManager:
         self.cb = ClipboardSender(
             enabled=(settings.get("output", "mode") == "keyboard"),
         )
+        self.tts = None  # TTSEngine, 由 RecognitionController 注入
         self._lock = threading.Lock()
+
+    # ---------- 语音输出 ----------
+    def tts_enabled(self) -> bool:
+        return bool(self.settings.get("tts", "enabled")) and self.tts is not None
+
+    def _speak(self, text: str) -> bool:
+        """尝试走语音输出; 返回 False 表示调用方应回退文字输出。"""
+        if not self.tts_enabled():
+            return False
+        try:
+            started = bool(self.tts.speak(text))
+        except Exception as e:
+            log(f"[tts] 语音输出异常, 回退文字: {e}")
+            return False
+        if not started:
+            log("[send] TTS 未就绪(未选模型?), 回退文字输出")
+            return False
+        mode = self.settings.get("output", "mode")
+        log(f"[send] 语音输出 模式={mode} 文本={text[:50]}")
+        if self.settings.get("output", "osc_typing_indicator"):
+            self.osc.typing(False)  # 不发文字, 但要清掉"正在输入"
+        return True
 
     def _ensure_mode(self):
         """发送前确保发送器与当前模式一致(UI 切模式后自动重建, 防误用)。"""
@@ -96,6 +123,9 @@ class OutputManager:
 
     def on_recording_started(self):
         s = self.settings
+        # 语音输出模式不发文字, 也就没有"正在输入"气泡可点
+        if self.tts_enabled():
+            return
         if s.get("output", "osc_typing_indicator"):
             with self._lock:
                 self.osc.typing(True)
@@ -106,6 +136,8 @@ class OutputManager:
 
     def send(self, text: str):
         if not text.strip():
+            return
+        if self._speak(text):
             return
         s = self.settings
         mode = s.get("output", "mode")
@@ -131,6 +163,8 @@ class OutputManager:
     def send_final(self, text: str):
         """AI 润色完成: 替换输入框里的原文并发送。"""
         if not text.strip():
+            return
+        if self._speak(text):
             return
         s = self.settings
         mode = s.get("output", "mode")

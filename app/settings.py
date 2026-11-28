@@ -110,8 +110,20 @@ DEFAULTS = {
         "local_api_key": "",
     },
     "ai_models": {
-        # capability: text=润色/翻译用文字模型, speech=云端语音识别模型
-        "list": [],   # [{name, capability, kind, provider, endpoint, api_key, model, timeout_sec}]
+        # capability: text=润色/翻译用文字模型, speech=云端语音识别, tts=语音合成
+        "list": [],   # [{name, capability, kind, provider, endpoint, api_key, model, timeout_sec, voice?, response_format?, speed?}]
+    },
+    "tts": {
+        "enabled": False,             # 语音输出总开关(开=不再发文字, 改播语音)
+        "use_model": "",              # 引用模型库 capability=tts 的条目名
+        "output_device": "",          # 播放设备名, 空=系统默认; 要让 VRChat 听到请选 VoiceMeeter Input
+        "monitor": True,              # 同时从耳机播一份(自己听)
+        "monitor_device": "",         # 监听设备, 空=系统默认
+        "volume": 1.0,                # 合成音量 0~1
+        "max_chars": 300,             # 单次朗读字符上限(按字符计费, 超长截断)
+        "stop_on_trigger": True,      # 再次触发(按住说话)时打断朗读
+        "fallback": "sapi",           # 合成失败: sapi=回退系统语音 / none=只显示文字
+        "toggle_hotkey": "",          # 预留: 键盘/VR 切换语音输出的按键(当前未启用)
     },
     "vr_overlay": {
         "enabled": True,
@@ -186,14 +198,18 @@ class Settings:
         # 0) 0.9.x 模型库没有 capability。按接口/模型名自动补齐，避免升级后
         #    语音模型出现在润色/翻译列表，或文字模型被识别后端误选。
         for entry in lst:
-            if entry.get("capability") in ("text", "speech"):
+            if entry.get("capability") in ("text", "speech", "tts"):
                 continue
             endpoint = (entry.get("endpoint") or "").lower()
             model = (entry.get("model") or "").lower()
-            is_speech = ("/audio/" in endpoint or "transcription" in endpoint
-                         or "sensevoice" in model or "speechasr" in model
-                         or "whisper" in model)
-            entry["capability"] = "speech" if is_speech else "text"
+            if "/audio/speech" in endpoint or "/tts" in endpoint or "tts" in model:
+                entry["capability"] = "tts"
+            elif ("/audio/" in endpoint or "transcription" in endpoint
+                  or "sensevoice" in model or "speechasr" in model
+                  or "whisper" in model):
+                entry["capability"] = "speech"
+            else:
+                entry["capability"] = "text"
         if lst:
             return
         # 1) 云端: AI 润色的真实配置(有 Key 才算数)

@@ -9,6 +9,7 @@ from .recorder import Recorder
 from .asr_engine import ASREngine
 from .cloud_asr import CloudASR
 from .output import OutputManager
+from .tts import TTSEngine
 from .vrc_status import vrc_ok
 from .log import log
 
@@ -20,6 +21,9 @@ class RecognitionController:
         self.asr = None
         self._backend = None
         self.output = OutputManager(settings)
+        # 语音输出(TTS): 输出层只认 OutputManager.tts, 开关在 settings.tts.enabled
+        self.tts = TTSEngine(settings, on_state=self._on_tts_state)
+        self.output.tts = self.tts
         self._lock = threading.Lock()
         self._active = False
         self._partial_text = ""
@@ -31,7 +35,17 @@ class RecognitionController:
         self.on_partial = None           # (text: str)
         self.on_finished = None          # (text: str)
         self.on_polish = None            # (polishing: bool, text: str) AI 润色中状态
+        self.on_tts_state = None         # (speaking: bool, text: str) 语音朗读中状态
         self.on_message_logged = None    # (dict: ts/original/final/polished) 发送成功记录
+
+    def _on_tts_state(self, speaking: bool, text: str):
+        """TTSEngine 的状态回调(在朗读线程里触发) -> 转给 GUI/悬浮窗, 失败不影响朗读。"""
+        if not self.on_tts_state:
+            return
+        try:
+            self.on_tts_state(speaking, text)
+        except Exception as e:
+            log(f"[controller] TTS 状态回调异常: {e}")
 
     def _log_message(self, original: str, final: str, polished: bool):
         """发送成功后上报一条对话记录(可被主窗口接走去 UI/持久化)。
@@ -141,6 +155,12 @@ class RecognitionController:
             self._active = True
         log("[controller] 触发: 开始识别")
         self._partial_text = ""
+        # 语音输出模式: 新触发立刻打断正在朗读的上一句, 让位给用户说话
+        if self.settings.get("tts", "enabled") and self.settings.get("tts", "stop_on_trigger"):
+            try:
+                self.tts.stop()
+            except Exception as e:
+                log(f"[controller] 打断朗读失败: {e}")
         self.recorder.device = self.settings.get("recognition", "mic_device") or ""
         try:
             self.recorder.start()
@@ -411,6 +431,22 @@ class RecognitionController:
             return False, f"模型条目 {name!r} 缺模型名或地址: 请到「AI 设置」补全"
         return True, ""
 
+    def tts_config_ready(self):
+        """语音输出配置是否就绪: 返回 (ok, 提示)。"""
+        name = (self.settings.get("tts", "use_model") or "").strip()
+        if not name:
+            return False, "还没选 TTS 模型: 请先到「AI 设置」添加「语音合成」模型, 再到「AI 语音」页选择"
+        entry = None
+        for m in self.settings.ai_models():
+            if m.get("name") == name:
+                entry = m
+                break
+        if not entry or (entry.get("capability") or "text") != "tts":
+            return False, f"TTS 模型 {name!r} 不存在或用途不是「语音合成」: 请到「AI 设置」修正"
+        if not (entry.get("model") or "").strip() or not (entry.get("endpoint") or "").strip():
+            return False, f"模型条目 {name!r} 缺模型名或接口地址: 请到「AI 设置」补全"
+        return True, ""
+
     def _translate(self, text: str):
         """把文本翻译成目标语言。返回译文; 未启用/配置不完整/失败返回 None。"""
         if not self.settings.get("translate", "enabled"):
@@ -482,6 +518,9 @@ class RecognitionController:
             return False, "模型名或 API 地址为空"
         try:
             timeout = max(3, min(int(entry.get("timeout_sec") or 15), 30))
+            if capability == "tts":
+                from .tts.providers import probe as tts_probe
+                return tts_probe(entry)
             if capability == "speech":
                 return CloudASR.probe(endpoint, api_key, model, timeout)
             result = self._chat_completion(
@@ -496,6 +535,7 @@ class RecognitionController:
         self.recorder = Recorder(self.settings.get("recognition", "sample_rate"),
                                  self.settings.get("recognition", "mic_device") or "")
         self.output.refresh()
+        self.tts.reload()
 
     def reload_asr(self):
         """重新初始化 ASR 后端(模型加载失败时用)。返回 (ok, 错误信息)。"""

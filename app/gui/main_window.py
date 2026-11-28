@@ -1,4 +1,4 @@
-﻿"""所有设置项都绑定 Settings 对象, 修改即保存, 无硬编码。"""
+"""所有设置项都绑定 Settings 对象, 修改即保存, 无硬编码。"""
 import os
 import sys
 import threading
@@ -133,6 +133,7 @@ PROVIDERS = {
         "name": "硅基流动",
         "text_endpoint": "https://api.siliconflow.cn/v1/chat/completions",
         "speech_endpoint": "https://api.siliconflow.cn/v1/audio/transcriptions",
+        "tts_endpoint": "https://api.siliconflow.cn/v1/audio/speech",
         "models_url": "https://api.siliconflow.cn/v1/models",
         "kind": "openai",
     },
@@ -140,6 +141,7 @@ PROVIDERS = {
         "name": "OpenAI (ChatGPT)",
         "text_endpoint": "https://api.openai.com/v1/chat/completions",
         "speech_endpoint": "https://api.openai.com/v1/audio/transcriptions",
+        "tts_endpoint": "https://api.openai.com/v1/audio/speech",
         "models_url": "https://api.openai.com/v1/models",
         "kind": "openai",
     },
@@ -910,11 +912,14 @@ class StatusPage(CardWidget):
     _state_sig = Signal(bool)    # 录音状态回调桥(controller 后台线程 -> 主线程)
     _partial_sig = Signal(str)   # 实时识别回调桥
     _finished_sig = Signal(str)  # 发送完成回调桥
+    _tts_sig = Signal(bool, str)  # 朗读状态回调桥
 
-    def __init__(self, controller: RecognitionController, settings: Settings, parent=None):
+    def __init__(self, controller: RecognitionController, settings: Settings,
+                 parent=None, on_output_toggle=None):
         super().__init__(parent)
         self.controller = controller
         self.settings = settings
+        self._on_output_toggle = on_output_toggle  # 首页"输出: 文字/语音"按钮回调
         self._outer = QVBoxLayout(self)
         self._outer.setContentsMargins(24, 24, 24, 24)
         self._outer.setSpacing(12)
@@ -977,6 +982,16 @@ class StatusPage(CardWidget):
         self.test_btn.pressed.connect(self._start)
         self.test_btn.released.connect(self._stop)
         v2.addWidget(self.test_btn)
+        # 输出模式切换: 文字(聊天框/剪贴板) <-> 语音(TTS)
+        out_row = QHBoxLayout()
+        self.output_btn = PushButton(tr("输出: 文字"))
+        self.output_btn.clicked.connect(self._toggle_output)
+        out_row.addWidget(self.output_btn)
+        out_row.addStretch(1)
+        v2.addLayout(out_row)
+        self.tts_label = CaptionLabel(tr("朗读: 空闲"))
+        self.tts_label.setWordWrap(True)
+        v2.addWidget(self.tts_label)
 
         # --- 模块 3: 最近发送 ---
         card_last = CardWidget()
@@ -1023,10 +1038,12 @@ class StatusPage(CardWidget):
         self._state_sig.connect(self._on_state)
         self._partial_sig.connect(self._on_partial)
         self._finished_sig.connect(self._on_finished)
+        self._tts_sig.connect(self._on_tts_state)
         # controller 回调可能来自录音/润色后台线程, 必须桥回主线程再碰 QWidget
         self.controller.on_state_changed = self._state_sig.emit
         self.controller.on_partial = self._partial_sig.emit
         self.controller.on_finished = self._finished_sig.emit
+        self.controller.on_tts_state = self._tts_sig.emit
 
         backend = self.controller.backend_name
         self.model_label.setText(tr("模型: 加载中..."))
@@ -1150,6 +1167,26 @@ class StatusPage(CardWidget):
     def _stop(self):
         self.controller.stop()
 
+    # ---------- 输出模式(文字 / 语音) ----------
+    def _toggle_output(self):
+        if self._on_output_toggle:
+            try:
+                self._on_output_toggle()
+            except Exception as e:
+                print(f"[gui] 切换输出模式失败: {e}")
+
+    def set_output_mode(self, mode: str):
+        """首页按钮文案: 当前实际输出模式。"""
+        self.output_btn.setText(tr("输出: 语音") if mode == "tts" else tr("输出: 文字"))
+
+    def _on_tts_state(self, speaking: bool, text: str):
+        """朗读状态(已由信号桥回主线程)。"""
+        if speaking:
+            self.tts_label.setText(tr("朗读: 朗读中… {text}",
+                                      text=(text or "")[:40]))
+        else:
+            self.tts_label.setText(tr("朗读: 空闲"))
+
 
 # ---------- 主窗口 ----------
 
@@ -1188,6 +1225,7 @@ class _ModelEditDialog(QDialog):
         self.capability_combo = ComboBox(self)
         self.capability_combo.addItem(tr("文字对话（润色/翻译）"), userData="text")
         self.capability_combo.addItem(tr("语音识别（语音转文字）"), userData="speech")
+        self.capability_combo.addItem(tr("语音合成（TTS）"), userData="tts")
         form.addRow(tr("模型用途"), self.capability_combo)
 
         self.kind_combo = ComboBox(self)
@@ -1216,6 +1254,22 @@ class _ModelEditDialog(QDialog):
         self.fetch_btn.clicked.connect(self._fetch)
         model_row.addWidget(self.fetch_btn)
         form.addRow(tr("模型 *"), model_row)
+
+        # TTS 专用: 音色 / 输出格式 / 语速(仅 capability=tts 显示)
+        from qfluentwidgets import DoubleSpinBox as _FluentDoubleSpinBox
+        self.voice_edit = LineEdit(self)
+        self.voice_edit.setPlaceholderText("FunAudioLLM/CosyVoice2-0.5B:anna")
+        form.addRow(tr("音色"), self.voice_edit)
+        self.format_combo = ComboBox(self)
+        self.format_combo.addItems(["wav", "pcm", "mp3"])
+        form.addRow(tr("输出格式"), self.format_combo)
+        self.speed_spin = _FluentDoubleSpinBox(self)
+        self.speed_spin.setRange(0.5, 2.0)
+        self.speed_spin.setSingleStep(0.1)
+        self.speed_spin.setDecimals(1)
+        self.speed_spin.setValue(1.0)
+        self.speed_spin.setFixedWidth(120)
+        form.addRow(tr("语速"), self.speed_spin)
 
         self.timeout_spin = QSpinBox(self)
         self.timeout_spin.setRange(5, 120)
@@ -1251,6 +1305,11 @@ class _ModelEditDialog(QDialog):
             self.endpoint_edit.setText(entry.get("endpoint", ""))
             self.key_edit.setText(entry.get("api_key", ""))
             self.model_edit.setText(entry.get("model", ""))
+            self.voice_edit.setText(entry.get("voice", ""))
+            fmt = (entry.get("response_format") or "wav").lower()
+            if fmt in ("wav", "pcm", "mp3"):
+                self.format_combo.setCurrentText(fmt)
+            self.speed_spin.setValue(float(entry.get("speed") or 1.0))
             self.timeout_spin.setValue(int(entry.get("timeout_sec", 15) or 15))
         self.capability_combo.currentIndexChanged.connect(self._on_capability_changed)
         self.kind_combo.currentIndexChanged.connect(self._on_kind_changed)
@@ -1265,15 +1324,22 @@ class _ModelEditDialog(QDialog):
 
     def _on_kind_changed(self, idx):
         is_local = idx == 1
+        cap = self.capability_combo.currentData() or "text"
         self._set_row_visible(self.layout(), self.provider_combo, not is_local)
-        is_speech = self.capability_combo.currentData() == "speech"
-        self.fetch_btn.setVisible(not is_local and not is_speech)
+        self.fetch_btn.setVisible(not is_local and cap == "text")
         if is_local:
-            self.endpoint_edit.setPlaceholderText("http://127.0.0.1:11434/v1/chat/completions")
+            placeholder = ("http://127.0.0.1:9880/tts" if cap == "tts"
+                           else "http://127.0.0.1:11434/v1/chat/completions")
+            self.endpoint_edit.setPlaceholderText(placeholder)
             self.key_edit.setPlaceholderText(tr("本地服务一般不用 Key, 留空即可"))
-            self.endpoint_edit.setText("http://127.0.0.1:11434/v1/chat/completions")
+            self.endpoint_edit.setText(placeholder)
         else:
-            suffix = "/v1/audio/transcriptions" if is_speech else "/v1/chat/completions"
+            if cap == "speech":
+                suffix = "/v1/audio/transcriptions"
+            elif cap == "tts":
+                suffix = "/v1/audio/speech"
+            else:
+                suffix = "/v1/chat/completions"
             self.endpoint_edit.setPlaceholderText("https://api.xxx.com" + suffix)
             self.key_edit.setPlaceholderText(tr("sk-... (本地模型一般留空)"))
 
@@ -1281,14 +1347,21 @@ class _ModelEditDialog(QDialog):
         self._sync_capability_ui(fill_endpoint=True)
 
     def _sync_capability_ui(self, fill_endpoint: bool):
-        is_speech = self.capability_combo.currentData() == "speech"
+        cap = self.capability_combo.currentData() or "text"
+        is_speech = cap == "speech"
+        is_tts = cap == "tts"
         if is_speech:
             self.kind_combo.setCurrentIndex(0)
         self.kind_combo.setEnabled(not is_speech)
         self._on_kind_changed(self.kind_combo.currentIndex())
-        self.model_edit.setPlaceholderText(
-            tr("语音模型名, 如 FunAudioLLM/SenseVoiceSmall") if is_speech
-            else tr("模型名, 如 deepseek-chat / qwen2.5:7b"))
+        for widget in (self.voice_edit, self.format_combo, self.speed_spin):
+            self._set_row_visible(self.layout(), widget, is_tts)
+        if is_speech:
+            self.model_edit.setPlaceholderText(tr("语音模型名, 如 FunAudioLLM/SenseVoiceSmall"))
+        elif is_tts:
+            self.model_edit.setPlaceholderText(tr("语音合成模型名, 如 FunAudioLLM/CosyVoice2-0.5B"))
+        else:
+            self.model_edit.setPlaceholderText(tr("模型名, 如 deepseek-chat / qwen2.5:7b"))
         if fill_endpoint:
             self._on_provider_changed(self.provider_combo.currentIndex())
 
@@ -1306,7 +1379,7 @@ class _ModelEditDialog(QDialog):
             self.endpoint_edit.clear()
 
     def _collect(self):
-        return {
+        data = {
             "name": self.name_edit.text().strip(),
             "capability": self.capability_combo.currentData() or "text",
             "kind": ("local" if self.kind_combo.currentIndex() == 1 else "cloud"),
@@ -1316,6 +1389,11 @@ class _ModelEditDialog(QDialog):
             "model": self.model_edit.text().strip(),
             "timeout_sec": self.timeout_spin.value(),
         }
+        if data["capability"] == "tts":
+            data["voice"] = self.voice_edit.text().strip()
+            data["response_format"] = (self.format_combo.currentText() or "wav").strip().lower()
+            data["speed"] = float(self.speed_spin.value())
+        return data
 
     def _save(self):
         data = self._collect()
@@ -1408,6 +1486,7 @@ class _ModelEditDialog(QDialog):
 class MainWindow(FluentWindow):
     _test_done = Signal(list)  # 一键测试结果 [(idx, ok, msg)] 后台线程 -> 主线程
     _tr_test_done = Signal(str, str)  # 翻译测试结果 (state, text) 后台线程 -> 主线程
+    _tts_test_done = Signal(bool, str)  # TTS 试听结果 (ok, 错误) 后台线程 -> 主线程
     _banner_sig = Signal(str)   # 启动检查发现新版本(后台线程 -> 主线程)
 
     def __init__(self, settings: Settings, controller: RecognitionController,
@@ -1421,7 +1500,8 @@ class MainWindow(FluentWindow):
         self.tray_visible = False
 
         # 状态页: SmoothScrollArea 包裹卡片, 避免 FluentWindow 下布局不激活
-        self.status_card = StatusPage(controller, settings, self)
+        self.status_card = StatusPage(controller, settings, self,
+                                      on_output_toggle=self._toggle_tts)
         self.status_page = SmoothScrollArea()
         self.status_page.setWidgetResizable(True)
         self.status_page.setWidget(self.status_card)
@@ -1447,6 +1527,11 @@ class MainWindow(FluentWindow):
         self._build_ai_models_page()
         self._transparent_scroll(self.ai_models_page)
 
+        self.tts_page = SmoothScrollArea()
+        self.tts_page.setWidgetResizable(True)
+        self._build_tts_page()
+        self._transparent_scroll(self.tts_page)
+
         self.log_page = LogPage()
 
         self.about_page = SmoothScrollArea()
@@ -1459,6 +1544,7 @@ class MainWindow(FluentWindow):
         self.polish_page.setObjectName("polishPage")
         self.translate_page.setObjectName("translatePage")
         self.ai_models_page.setObjectName("aiModelsPage")
+        self.tts_page.setObjectName("ttsPage")
         self.log_page.setObjectName("logPage")
 
         # 对话记录页: 信号发自触发/润色线程, UI 必须主线程
@@ -1478,6 +1564,7 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.chat_log_page, FluentIcon.HISTORY, tr("对话记录"))
         self.addSubInterface(self.polish_page, FluentIcon.EDIT, tr("AI 润色"))
         self.addSubInterface(self.translate_page, FluentIcon.LANGUAGE, tr("AI 翻译"))
+        self.addSubInterface(self.tts_page, FluentIcon.SPEAKERS, tr("AI 语音"))
         self.addSubInterface(self.ai_models_page, FluentIcon.ROBOT, tr("AI 设置"),
                              NavigationItemPosition.BOTTOM)
         self.addSubInterface(self.settings_page, FluentIcon.SETTING, tr("设置"),
@@ -2158,6 +2245,232 @@ class MainWindow(FluentWindow):
             tr("翻译测试"), tr("把「{sample}」翻译成{lang}并显示结果", sample=sample, lang=lang), tr("翻译"), _test_translate,
             icon=FluentIcon.SEND))
 
+    # ---------- AI 语音(TTS) ----------
+
+    def _build_tts_page(self):
+        """AI 语音: 识别结果转 TTS 播放, 不再发送聊天框文字。"""
+        s = self.settings
+        scroll_widget = QWidget()
+        self.tts_page.setWidget(scroll_widget)
+        scroll_widget.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QVBoxLayout(scroll_widget)
+        layout.setContentsMargins(24, 12, 24, 16)
+        layout.setSpacing(10)
+
+        self.tts_banner = self._make_model_banner(self.tts_page)
+        layout.addWidget(self.tts_banner)
+        self.tts_warn = self._make_model_banner(self.tts_page)
+        layout.addWidget(self.tts_warn)
+
+        grp = VRCSettingCardGroup(tr("语音输出设置"), self.tts_page)
+
+        def _set_enabled(v):
+            """打开前先校验配置, 不完整就回弹开关, 杜绝"开了却没声音"。"""
+            if v:
+                ok, tip = self.controller.tts_config_ready()
+                if not ok:
+                    InfoBar.warning(tr("语音输出未启用"), tip, parent=self, duration=8000)
+                    self.tts_enable_card.switch.setChecked(False)
+                    return
+            s.set("tts", "enabled", v)
+            self._update_tts_state()
+
+        self.tts_enable_card = SwitchCard(
+            tr("启用语音输出"),
+            tr("识别结果转为语音播放, 不再发送到聊天框(需先在「AI 设置」添加语音合成模型)"),
+            lambda: s.get("tts", "enabled"), _set_enabled, icon=FluentIcon.SPEAKERS)
+        grp.addSettingCard(self.tts_enable_card)
+
+        self.tts_model_card = ComboCard(
+            tr("使用 TTS 模型"),
+            tr("模型库里的语音合成条目; 网上模型和本地服务都可以"),
+            s.ai_model_names("tts"),
+            lambda: s.get("tts", "use_model"),
+            lambda v: (s.set("tts", "use_model", v), self._update_tts_state()),
+            icon=FluentIcon.ROBOT)
+        grp.addSettingCard(self.tts_model_card)
+
+        devices = [d[0] for d in self._tts_devices()]
+        out_card = ComboCard(
+            tr("输出设备"),
+            tr("要让 VRChat 里的人听到, 请选 VoiceMeeter Input(或你的虚拟声卡)"),
+            [tr("(默认)")] + devices,
+            lambda: s.get("tts", "output_device") or tr("(默认)"),
+            lambda v: (s.set("tts", "output_device",
+                             "" if v == tr("(默认)") else v), self._update_tts_state()),
+            icon=FluentIcon.SPEAKERS)
+        self.tts_out_card = out_card
+        grp.addSettingCard(out_card)
+        out_refresh = PushButton(tr("刷新"))
+        out_refresh.setFixedWidth(72)
+        out_refresh.clicked.connect(self._refresh_tts_devices)
+        out_card.hBoxLayout.addWidget(out_refresh, 0, Qt.AlignmentFlag.AlignRight)
+
+        grp.addSettingCard(SwitchCard(
+            tr("耳机监听"), tr("同时从耳机播一份, 方便确认合成效果"),
+            lambda: s.get("tts", "monitor"),
+            lambda v: (s.set("tts", "monitor", v), self._update_tts_state()),
+            icon=FluentIcon.HEART))
+        mon_card = ComboCard(
+            tr("监听设备"), tr("空=系统默认输出"),
+            [tr("(默认)")] + devices,
+            lambda: s.get("tts", "monitor_device") or tr("(默认)"),
+            lambda v: s.set("tts", "monitor_device", "" if v == tr("(默认)") else v),
+            icon=FluentIcon.HEART)
+        self.tts_mon_card = mon_card
+        grp.addSettingCard(mon_card)
+
+        grp.addSettingCard(NumberCard(
+            tr("音量"), tr("0.1~1.0"), lambda: s.get("tts", "volume"),
+            lambda v: s.set("tts", "volume", v), 0.1, 1.0, 0.1, icon=FluentIcon.VOLUME))
+        grp.addSettingCard(NumberCard(
+            tr("最长朗读字符"), tr("超长截断(语音按字符计费)"),
+            lambda: s.get("tts", "max_chars"),
+            lambda v: s.set("tts", "max_chars", int(v)), 50, 2000, 10, icon=FluentIcon.EDIT))
+        grp.addSettingCard(SwitchCard(
+            tr("按住说话时打断朗读"), tr("再次按手柄/热键立刻停止朗读并开始识别"),
+            lambda: s.get("tts", "stop_on_trigger"),
+            lambda v: s.set("tts", "stop_on_trigger", v), icon=FluentIcon.FINGERPRINT))
+        grp.addSettingCard(ComboCard(
+            tr("合成失败时"), tr("网络/接口出错时的兜底"),
+            [tr("系统语音(SAPI)"), tr("只显示文字")],
+            lambda: s.get("tts", "fallback"),
+            lambda v: s.set("tts", "fallback", v),
+            value_map={"sapi": tr("系统语音(SAPI)"), "none": tr("只显示文字")},
+            icon=FluentIcon.HISTORY))
+        grp.addSettingCard(ButtonCard(
+            tr("试听"), tr("用当前 TTS 模型合成一句话播放, 验证设备与音色"),
+            tr("试听"), self._tts_test, icon=FluentIcon.MICROPHONE))
+        layout.addWidget(grp)
+        layout.addStretch(1)
+
+        self._tts_test_done.connect(self._on_tts_test_done)
+        self._refresh_tts_devices()
+        self._update_tts_state()
+
+    @staticmethod
+    def _tts_devices():
+        try:
+            from ..tts.player import output_devices
+            return output_devices()
+        except Exception:
+            return []
+
+    def _refresh_tts_devices(self):
+        """刷新输出/监听设备下拉(插拔设备后不用重启)。"""
+        items = [tr("(默认)")] + [d[0] for d in self._tts_devices()]
+        for attr, key in (("tts_out_card", "output_device"),
+                          ("tts_mon_card", "monitor_device")):
+            card = getattr(self, attr, None)
+            if card is None:
+                continue
+            try:
+                card.combo.blockSignals(True)
+                card.combo.clear()
+                card.combo.addItems(items)
+                cur = self.settings.get("tts", key) or tr("(默认)")
+                if cur in items:
+                    card.combo.setCurrentText(cur)
+                card.combo.blockSignals(False)
+            except Exception:
+                pass
+
+    def _tts_test(self):
+        ok, tip = self.controller.tts_config_ready()
+        if not ok:
+            InfoBar.warning(tr("试听失败"), tip, parent=self, duration=8000)
+            return
+
+        def work():
+            ok2, err = self.controller.tts.preview()
+            self._tts_test_done.emit(ok2, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_tts_test_done(self, ok, err):
+        """主线程: 显示试听结果。"""
+        if ok:
+            InfoBar.success(tr("试听成功"), tr("已播放, 检查设备与音色是否符合预期"),
+                            parent=self, duration=4000)
+        else:
+            InfoBar.error(tr("试听失败"), (err or "")[:200], parent=self, duration=8000)
+
+    def _toggle_tts(self):
+        """首页"输出: 文字/语音"按钮: 互切输出模式(与设置页、托盘同步)。"""
+        s = self.settings
+        want = not bool(s.get("tts", "enabled"))
+        if want:
+            ok, tip = self.controller.tts_config_ready()
+            if not ok:
+                InfoBar.warning(tr("语音输出未启用"), tip, parent=self, duration=8000)
+                return
+        s.set("tts", "enabled", want)
+        try:
+            sw = self.tts_enable_card.switch
+            sw.blockSignals(True)
+            sw.setChecked(want)
+            sw.blockSignals(False)
+        except Exception:
+            pass
+        self._update_tts_state()
+        InfoBar.success(tr("已切换到语音输出") if want else tr("已切换到文字输出"),
+                        "", parent=self, duration=2000)
+
+    def _update_tts_state(self):
+        """刷新 TTS 页横幅、设备路由提醒、首页输出模式按钮。"""
+        s = self.settings
+        names = s.ai_model_names("tts")
+        cur = s.get("tts", "use_model") or ""
+        banner = getattr(self, "tts_banner", None)
+        if banner is not None:
+            if not names:
+                banner.setStyleSheet(self._BANNER_RED)
+                banner._mb_icon.setIcon(FluentIcon.MESSAGE)
+                banner._mb_title.setText(tr("没有配置 TTS 模型"))
+                banner._mb_sub.setText(tr("请到「AI 设置」页添加「语音合成」模型, 添加后回来就能用"))
+                banner.show()
+            elif s.get("tts", "enabled"):
+                banner.setStyleSheet(self._BANNER_GREEN)
+                banner._mb_icon.setIcon(FluentIcon.CHECKBOX)
+                banner._mb_title.setText(tr("语音输出正在工作！"))
+                banner._mb_sub.setText(tr("当前模型: ") + cur)
+                banner.show()
+            else:
+                banner.hide()
+        warn = getattr(self, "tts_warn", None)
+        if warn is not None:
+            mic = s.get("recognition", "mic_device") or ""
+            out = s.get("tts", "output_device") or ""
+            if out and mic and out == mic:
+                warn.setStyleSheet(self._BANNER_RED)
+                warn._mb_icon.setIcon(FluentIcon.MESSAGE)
+                warn._mb_title.setText(tr("输出设备与录音设备相同"))
+                warn._mb_sub.setText(tr("会把朗读内容再识别一遍; 请把输出改到虚拟声卡"))
+                warn.show()
+            elif not out:
+                warn.setStyleSheet(self._BANNER_RED)
+                warn._mb_icon.setIcon(FluentIcon.MESSAGE)
+                warn._mb_title.setText(tr("输出设备是系统默认"))
+                warn._mb_sub.setText(tr("VRChat 里的人听不到; 请选 VoiceMeeter Input 等虚拟声卡"))
+                warn.show()
+            else:
+                warn.hide()
+        try:
+            self.status_card.set_output_mode("tts" if s.get("tts", "enabled") else "text")
+        except Exception:
+            pass
+
+    def sync_tts_from_settings(self):
+        """托盘切换语音输出后同步设置页开关与横幅。"""
+        try:
+            sw = self.tts_enable_card.switch
+            sw.blockSignals(True)
+            sw.setChecked(bool(self.settings.get("tts", "enabled")))
+            sw.blockSignals(False)
+        except Exception:
+            pass
+        self._update_tts_state()
+
     def _on_tr_test_done(self, state, text):
         """主线程: 显示翻译测试结果。"""
         if state == "ok":
@@ -2343,9 +2656,10 @@ class MainWindow(FluentWindow):
                 "QFrame#modelCard{border:2px solid #f87171;border-radius:8px;}")
 
     def _refresh_model_combos(self):
-        """        """
+        """模型库变化后刷新所有引用它的下拉(识别/润色/翻译/TTS)与提醒横幅。"""
         speech_names = self.settings.ai_model_names("speech")
         text_names = self.settings.ai_model_names("text")
+        tts_names = self.settings.ai_model_names("tts")
         # 设置页云端识别模型下拉 + 无模型警告横幅
         rec_card = getattr(self, "cloud_model_card", None)
         if rec_card is not None:
@@ -2357,30 +2671,33 @@ class MainWindow(FluentWindow):
         rec_banner = getattr(self, "rec_banner", None)
         if rec_banner is not None:
             rec_banner.setVisible(not bool(speech_names))
-        for card_attr, section in (("polish_model_card", "polish"),
-                                   ("tr_model_card", "translate")):
+        for card_attr, section, names in (("polish_model_card", "polish", text_names),
+                                          ("tr_model_card", "translate", text_names),
+                                          ("tts_model_card", "tts", tts_names)):
             card = getattr(self, card_attr, None)
             if card is None:
                 continue
             card.combo.blockSignals(True)
             cur = self.settings.get(section, "use_model")
             card.combo.clear()
-            card.combo.addItems(text_names)
-            if cur in text_names:
+            card.combo.addItems(names)
+            if cur in names:
                 card.combo.setCurrentText(cur)
-            elif text_names and not cur:
+            elif names and not cur:
                 # 没选过: 默认用第一个, 直接写回配置(否则显示有值但实际不生效)
-                card.combo.setCurrentText(text_names[0])
-                self.settings.set(section, "use_model", text_names[0])
-            elif cur not in text_names:
+                card.combo.setCurrentText(names[0])
+                self.settings.set(section, "use_model", names[0])
+            elif cur not in names:
                 self.settings.set(section, "use_model", "")
             card.combo.blockSignals(False)
-            card.setVisible(bool(text_names))
-            self._update_model_banner(section)
+            card.setVisible(bool(names))
+            if section != "tts":
+                self._update_model_banner(section)
         try:
             self.ai_models_grp._force_relayout()
         except Exception:
             pass
+        self._update_tts_state()
 
     _BANNER_RED = """QFrame#modelBanner {
                 background-color: #FDECEA;

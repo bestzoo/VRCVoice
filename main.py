@@ -86,6 +86,10 @@ class TrayIcon:
                                checked=bool(settings.get("translate", "enabled")))
         act_translate.triggered.connect(self._toggle_translate)
         self._translate_action = act_translate
+        act_tts = Action(FluentIcon.SPEAKERS, tr("语音输出"), menu, checkable=True,
+                         checked=bool(settings.get("tts", "enabled")))
+        act_tts.triggered.connect(self._toggle_tts)
+        self._tts_action = act_tts
 
         act_restart = Action(FluentIcon.SYNC, tr("重启软件"), menu)
         act_restart.triggered.connect(self._restart)
@@ -96,6 +100,7 @@ class TrayIcon:
         menu.addSeparator()
         menu.addAction(act_polish)
         menu.addAction(act_translate)
+        menu.addAction(act_tts)
         menu.addSeparator()
         menu.addAction(act_restart)
         menu.addAction(act_quit)
@@ -108,6 +113,7 @@ class TrayIcon:
         """打开菜单前从设置同步勾选状态(设置页可能改过)。"""
         self._polish_action.setChecked(bool(self.settings.get("polish", "enabled")))
         self._translate_action.setChecked(bool(self.settings.get("translate", "enabled")))
+        self._tts_action.setChecked(bool(self.settings.get("tts", "enabled")))
 
     def _toggle_polish(self, checked: bool):
         self.settings.set("polish", "enabled", bool(checked))
@@ -138,6 +144,26 @@ class TrayIcon:
             pass
         self.tray.showMessage(
             tr("AI 翻译"), tr("已开启") if checked else tr("已关闭"),
+            QSystemTrayIcon.MessageIcon.Information, 1500)
+
+    def _toggle_tts(self, checked: bool):
+        """托盘切换语音输出(与设置页、首页按钮同步)。"""
+        if checked:
+            ok, tip = self.controller.tts_config_ready()
+            if not ok:
+                self._tts_action.setChecked(False)
+                self.tray.showMessage(
+                    tr("语音输出未启用"), tip,
+                    QSystemTrayIcon.MessageIcon.Warning, 5000)
+                return
+        self.settings.set("tts", "enabled", bool(checked))
+        self.settings.save()
+        try:
+            self.window.sync_tts_from_settings()
+        except Exception:
+            pass
+        self.tray.showMessage(
+            tr("语音输出"), tr("已开启") if checked else tr("已关闭"),
             QSystemTrayIcon.MessageIcon.Information, 1500)
 
     def _restart(self):
@@ -396,6 +422,9 @@ def main():
             if state == "recording":
                 # 识别中保持显示: 取消一切残留隐藏定时(修复"识别中突然消失/反复闪")
                 _cancel_hide()
+            if state == "speak":
+                # 朗读中: 同样保持显示(内容就是正在念的文本), 朗读结束后由 idle 接管隐藏
+                _cancel_hide()
             ov.update(state, text)
             if state == "polish":
                 # AI 润色中: 保持显示直到润色完成(result 状态会调度隐藏)
@@ -412,6 +441,7 @@ def main():
             o_state, o_partial, o_finished, o_polish = (
                 controller.on_state_changed, controller.on_partial,
                 controller.on_finished, controller.on_polish)
+            o_tts = controller.on_tts_state
 
             def state_cb(rec):
                 bridge.sig.emit("recording" if rec else "idle", "")
@@ -421,6 +451,10 @@ def main():
 
             def polish_cb(polishing, text):
                 bridge.sig.emit("polish" if polishing else "idle", text)
+
+            def tts_cb(speaking, text):
+                # 朗读中: 悬浮窗保留识别文本, 只换状态徽标(方便用户核对内容)
+                bridge.sig.emit("speak" if speaking else "idle", text or "")
 
             def finished_cb(text):
                 if text.startswith("[错误]"):
@@ -440,6 +474,8 @@ def main():
                 o_finished(t) if o_finished else None, finished_cb(t))
             controller.on_polish = lambda b, t: (
                 o_polish(b, t) if o_polish else None, polish_cb(b, t))
+            controller.on_tts_state = lambda b, t: (
+                o_tts(b, t) if o_tts else None, tts_cb(b, t))
 
         def _vr_init():
             retry_timer.stop()
@@ -565,6 +601,10 @@ def main():
 
     if hotkey_holder["listener"]:
         hotkey_holder["listener"].stop()
+    try:
+        controller.tts.shutdown()
+    except Exception:
+        pass
     if vr_state["poller"]:
         vr_state["poller"].stop()
     if vr_state["overlay"]:
