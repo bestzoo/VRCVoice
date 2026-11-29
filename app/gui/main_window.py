@@ -1406,6 +1406,10 @@ class _ModelEditDialog(QDialog):
         self.save_btn.clicked.connect(self._save)
         btns.addWidget(self.save_btn)
         form.addRow(btns)
+        # 测试/校验结果就地显示, 不用 InfoBar: 浮在对话框上会盖住表单字段(看着像两层文字)
+        self.test_label = CaptionLabel("")
+        self.test_label.setWordWrap(True)
+        form.addRow(self.test_label)
 
         # 预填
         if entry:
@@ -1522,27 +1526,26 @@ class _ModelEditDialog(QDialog):
     def _save(self):
         data = self._collect()
         if not data["name"]:
-            InfoBar.warning(tr("请填名称"), "", parent=self)
+            self._set_test_status(tr("请填名称"), "warn")
             return
         if not data["model"]:
-            InfoBar.warning(tr("请填模型名"), "", parent=self)
+            self._set_test_status(tr("请填模型名"), "warn")
             return
         if not data["endpoint"]:
-            InfoBar.warning(tr("请填 API 地址"), "", parent=self)
+            self._set_test_status(tr("请填 API 地址"), "warn")
             return
         # 硅基流动的音色必须写成 "模型:音色"; 只填 diana 会 400 Invalid voice
         if (data["capability"] == "tts"
                 and (data["provider"] or "") == "siliconflow"
                 and data.get("voice")
                 and ":" not in data["voice"]):
-            InfoBar.warning(
-                tr("音色格式不对"),
-                tr("硅基流动的音色要写成 模型:音色，例如 FunAudioLLM/CosyVoice2-0.5B:anna"),
-                parent=self, duration=8000)
+            self._set_test_status(
+                tr("硅基流动的音色要写成 模型:音色，例如 FunAudioLLM/CosyVoice2-0.5B:anna"), "fail")
             return
         for m in self.settings.ai_models():
             if m.get("name") == data["name"] and m is not self.entry:
-                InfoBar.warning(tr("已有同名模型 {name}", name=repr(data["name"])), tr("换个名字"), parent=self)
+                self._set_test_status(
+                    tr("已有同名模型 {name}", name=repr(data["name"])) + "，" + tr("换个名字"), "warn")
                 return
         self.result_entry = data
         self.accept()
@@ -1595,13 +1598,20 @@ class _ModelEditDialog(QDialog):
         self.fetch_btn.setText(tr("获取模型"))
         InfoBar.error(tr("获取模型失败"), err[:120], parent=self, duration=8000)
 
+    def _set_test_status(self, text: str, kind: str = ""):
+        """对话框内的测试/校验提示(就地显示, 不用浮层)。"""
+        colors = {"ok": "#2ea121", "fail": "#d13438", "warn": "#b8860b"}
+        self.test_label.setStyleSheet(f"color: {colors.get(kind, '#8a8a8a')};")
+        self.test_label.setText(text or "")
+
     def _test(self):
         data = self._collect()
         if not data["model"] or not data["endpoint"]:
-            InfoBar.warning(tr("先填模型名和 API 地址"), "", parent=self)
+            self._set_test_status(tr("先填模型名和 API 地址"), "warn")
             return
         self.test_btn.setEnabled(False)
         self.test_btn.setText(tr("测试中..."))
+        self._set_test_status(tr("测试中..."))
         threading.Thread(target=self._test_bg, args=(data,), daemon=True).start()
 
     def _test_bg(self, data: dict):
@@ -1612,9 +1622,9 @@ class _ModelEditDialog(QDialog):
         self.test_btn.setEnabled(True)
         self.test_btn.setText(tr("测试连通"))
         if ok:
-            InfoBar.success(tr("测试成功"), text, parent=self, duration=5000)
+            self._set_test_status(tr("✓ 测试成功：{text}", text=text), "ok")
         else:
-            InfoBar.error(tr("测试失败"), text, parent=self, duration=8000)
+            self._set_test_status(tr("✗ 测试失败：{text}", text=text), "fail")
 
 
 class MainWindow(FluentWindow):
