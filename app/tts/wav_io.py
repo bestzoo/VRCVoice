@@ -8,6 +8,8 @@ import struct
 
 import numpy as np
 
+from ..dsp import resample  # noqa: F401  (对外仍从 wav_io 导出, 播放器/测试一直这么用)
+
 
 class WavError(ValueError):
     """WAV 数据不合法。"""
@@ -93,16 +95,6 @@ def decode_pcm16(payload: bytes, channels: int = 1) -> np.ndarray:
         usable = (data.size // channels) * channels
         data = data[:usable].reshape(-1, channels).mean(axis=1)
     return np.ascontiguousarray(data, dtype=np.float32)
-
-
-def resample(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """线性插值重采样。语音场景足够, 且不引入额外依赖。"""
-    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate or samples.size == 0:
-        return samples.astype(np.float32, copy=False)
-    n = max(1, int(round(samples.size * dst_rate / float(src_rate))))
-    src_idx = np.linspace(0.0, samples.size - 1, n, dtype=np.float32)
-    out = np.interp(src_idx, np.arange(samples.size, dtype=np.float32), samples)
-    return out.astype(np.float32, copy=False)
 
 
 def duration_sec(samples: np.ndarray, rate: int) -> float:
