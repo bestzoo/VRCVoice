@@ -45,31 +45,28 @@ class Recorder:
 
     @staticmethod
     def list_devices() -> list:
-        """返回可用输入设备 [(名称, 是否默认), ...]"""
+        """返回可用输入设备 [(名称, 是否默认), ...]。
+
+        走 audio_devices: 同名设备跨 host API 去重, 优先 WASAPI(名字完整、无 MME 31 字符截断),
+        虚拟声卡排前面。"""
+        from .audio_devices import default_input_name, list_inputs
         try:
-            devs = sd.query_devices()
-            out = []
-            for i, d in enumerate(devs):
-                if d["max_input_channels"] > 0:
-                    out.append((d["name"], i == sd.default.device[0]))
-            return out
+            default = default_input_name()
+            return [(name, name == default) for name, _idx, _rate in list_inputs()]
         except Exception as e:
             print(f"[recorder] 枚举设备失败: {e}")
             return []
 
     @staticmethod
     def resolve_device(name: str):
-        """按名称找设备索引; 找不到回默认。"""
+        """按名称找设备索引(同名优先 WASAPI); 找不到回默认(None)。"""
+        from .audio_devices import resolve_input
         if not name:
             return None
         try:
-            devs = sd.query_devices()
-            for i, d in enumerate(devs):
-                if d["name"] == name:
-                    return i
+            return resolve_input(name)
         except Exception:
-            pass
-        return None
+            return None
 
     def start(self):
         if self._recording:

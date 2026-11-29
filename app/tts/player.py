@@ -8,6 +8,7 @@ import threading
 import numpy as np
 import sounddevice as sd
 
+from ..audio_devices import list_outputs, resolve_output
 from ..log import log
 from .wav_io import resample
 
@@ -17,28 +18,12 @@ class PlayerError(RuntimeError):
 
 
 def output_devices():
-    """返回 [(名称, 索引, 默认采样率)]。"""
-    out = []
-    try:
-        for i, d in enumerate(sd.query_devices()):
-            if d.get("max_output_channels", 0) > 0:
-                out.append((d["name"], i, int(d.get("default_samplerate") or 48000)))
-    except Exception as e:
-        log(f"[tts] 枚举输出设备失败: {e}")
-    return out
+    """[(设备名, 索引, 默认采样率)]。
 
-
-def resolve_output(name: str):
-    """按名称找输出设备索引; 空名返回 None(= 系统默认)。"""
-    if not name:
-        return None
-    try:
-        for i, d in enumerate(sd.query_devices()):
-            if d.get("max_output_channels", 0) > 0 and d["name"] == name:
-                return i
-    except Exception:
-        pass
-    return None
+    去重 + 优先 WASAPI 由 audio_devices 统一处理: PortAudio 会把同一块声卡在
+    MME/DirectSound/WASAPI/WDM-KS 下重复列出(本机 61 个 → 14 个真实设备)。
+    """
+    return list_outputs()
 
 
 class AudioPlayer:

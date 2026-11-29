@@ -2356,6 +2356,30 @@ class MainWindow(FluentWindow):
         except Exception:
             return []
 
+    @staticmethod
+    def _fit_device_combo(card, items, max_width: int = 520):
+        """设备名可能很长: 按最长项自适应下拉框宽度(封顶), 完整名字挂 tooltip。
+
+        qfluentwidgets 的 ComboBox 弹层最小宽度跟随控件宽度, 拉开后列表里也能看全。
+        """
+        from PySide6.QtGui import QFontMetrics
+        combo = getattr(card, "combo", None)
+        if combo is None:
+            return
+        try:
+            fm = QFontMetrics(combo.font())
+            widest = max([fm.horizontalAdvance(str(i)) for i in items] or [0])
+            width = min(max_width, max(220, widest + 56))
+            combo.setMinimumWidth(width)
+            combo.setMaximumWidth(width)
+        except Exception:
+            pass
+        try:
+            combo.setToolTip(combo.currentText())
+            combo.currentTextChanged.connect(lambda t, c=combo: c.setToolTip(t))
+        except Exception:
+            pass
+
     def _refresh_tts_devices(self):
         """刷新输出/监听设备下拉(插拔设备后不用重启)。"""
         items = [tr("(默认)")] + [d[0] for d in self._tts_devices()]
@@ -2374,6 +2398,7 @@ class MainWindow(FluentWindow):
                 card.combo.blockSignals(False)
             except Exception:
                 pass
+            self._fit_device_combo(card, items)
 
     def _tts_test(self):
         ok, tip = self.controller.tts_config_ready()
@@ -2816,6 +2841,7 @@ class MainWindow(FluentWindow):
             if cur in items:
                 self.mic_card.combo.setCurrentText(cur)
             self.mic_card.combo.blockSignals(False)
+            self._fit_device_combo(self.mic_card, items)
         except Exception:
             pass
 
