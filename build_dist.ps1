@@ -40,6 +40,12 @@ foreach ($name in $requiredModels) {
 
 Write-Host "==> 2/4 PyInstaller 打包"
 $outRoot = Join-Path $root $OutDir
+$runningExe = @(Get-Process VRCVoice -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and $_.Path.StartsWith($outRoot, [System.StringComparison]::OrdinalIgnoreCase) })
+if ($runningExe.Count -gt 0) {
+    $pids = ($runningExe | ForEach-Object { $_.Id }) -join ', '
+    throw "输出目录里的 VRCVoice.exe 正在运行(pid $pids): 请先退出它, 或用 -OutDir 换一个目录打包"
+}
 & $pyinstaller --clean --noconfirm --distpath $outRoot --workpath (Join-Path $root "build") VRCVoice.spec
 if ($LASTEXITCODE -ne 0) { throw "打包失败" }
 
