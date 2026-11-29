@@ -24,6 +24,7 @@ from ..settings import Settings, APP_BANNER
 from ..controller import RecognitionController
 from .. import autostart
 from ..i18n import tr
+from ..languages import LANGUAGES, normalize_hint
 from ..update_checker import (local_version, check_latest, download_release,
                               update_dir, RELEASE_URL)
 from .log_page import LogPage
@@ -159,6 +160,27 @@ PROVIDERS = {
     },
 }
 
+def _is_local_endpoint(url: str) -> bool:
+    """127.x / localhost / 局域网地址 -> 视为本地服务(只影响模型列表的标签显示)。"""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(url or "").hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "::1") or host.startswith("127."):
+        return True
+    if host.startswith("192.168.") or host.startswith("10.") or host.startswith("169.254."):
+        return True
+    if host.startswith("172."):
+        try:
+            return 16 <= int(host.split(".")[1]) <= 31
+        except Exception:
+            return False
+    return False
+
+
 class _BaseCard(SettingCard):
     def __init__(self, title, content, parent=None, icon=None):
         super().__init__(icon or FluentIcon.SETTING, title, content, parent)
@@ -190,6 +212,78 @@ class ComboCard(_BaseCard):
 
     def set_after_change(self, fn):
         self._after = fn
+
+
+class LanguageHintCard(_BaseCard):
+    """语言提示: 常用语言下拉 + 自定义输入 + 留空(自动)。
+
+    存的是 ISO 码(zh/en/ja/…), 空串=自动。填中文(如"日语")会让云端接口 400,
+    所以自定义输入要过 normalize_hint 校验, 不合法就回退上次有效值。
+    """
+
+    def __init__(self, title, content, getter, setter, parent=None, icon=None):
+        super().__init__(title, content, parent, icon)
+        self._getter = getter
+        self._setter = setter
+        self._codes = [c for c, _zh, _en in LANGUAGES]
+
+        self.edit = LineEdit(self)
+        self.edit.setPlaceholderText("ja / ko / fr-CA")
+        self.edit.setFixedWidth(140)
+        self.edit.hide()
+
+        self.combo = ComboBox(self)
+        self.combo.addItem(tr("自动（留空）"), userData="")
+        for code, zh, _en in LANGUAGES:
+            self.combo.addItem(f"{tr(zh)} ({code})", userData=code)
+        self.combo.addItem(tr("自定义…"), userData="__custom__")
+        self.combo.setFixedWidth(190)
+
+        self.hBoxLayout.addWidget(self.edit, 0, Qt.AlignmentFlag.AlignRight)
+        self.hBoxLayout.addWidget(self.combo, 0, Qt.AlignmentFlag.AlignRight)
+
+        self._apply_value(getter())
+        self.combo.currentIndexChanged.connect(self._on_pick)
+        self.edit.editingFinished.connect(self._on_custom)
+
+    def _apply_value(self, value: str):
+        v = (value or "").strip()
+        if not v:
+            data = ""
+        elif v in self._codes:
+            data = v
+        else:
+            data = "__custom__"
+            self.edit.setText(v)
+        idx = self.combo.findData(data)
+        self.combo.blockSignals(True)
+        self.combo.setCurrentIndex(max(0, idx))
+        self.combo.blockSignals(False)
+        self.edit.setVisible(data == "__custom__")
+
+    def _on_pick(self, _idx):
+        data = self.combo.currentData()
+        if data == "__custom__":
+            self.edit.show()
+            self.edit.setFocus()
+            if self.edit.text().strip():
+                self._commit(self.edit.text())
+            return
+        self.edit.hide()
+        self._commit(data or "")
+
+    def _on_custom(self):
+        if self.combo.currentData() != "__custom__":
+            return
+        self._commit(self.edit.text())
+
+    def _commit(self, value: str):
+        ok, stored, err = normalize_hint(value)
+        if not ok:
+            InfoBar.warning(tr("语言提示格式不对"), tr(err), parent=self, duration=6000)
+            self._apply_value(self._getter())
+            return
+        self._setter(stored)
 
 
 class SwitchCard(_BaseCard):
@@ -1231,6 +1325,12 @@ class _ModelEditDialog(QDialog):
         self.kind_combo = ComboBox(self)
         self.kind_combo.addItems([tr("云端服务"), tr("本地模型")])
         form.addRow(tr("类型"), self.kind_combo)
+        # 语音识别的"类型"对功能没有意义(kind 只是标签), 选中时隐藏并给一行说明
+        self.cap_hint = QLabel(tr("语音识别走云端 OpenAI 兼容接口；本地 ASR 服务填 http://127.0.0.1:… 的地址也可以"))
+        self.cap_hint.setWordWrap(True)
+        self.cap_hint.setStyleSheet("color:#8a8a8a;")
+        form.addRow(tr("说明"), self.cap_hint)
+        self.cap_hint.hide()
 
         self.provider_combo = ComboBox(self)
         for raw, disp in self._PROVIDER_ITEMS:
@@ -1259,6 +1359,8 @@ class _ModelEditDialog(QDialog):
         from qfluentwidgets import DoubleSpinBox as _FluentDoubleSpinBox
         self.voice_edit = LineEdit(self)
         self.voice_edit.setPlaceholderText("FunAudioLLM/CosyVoice2-0.5B:anna")
+        self.voice_edit.setToolTip(tr("硅基流动要写成 模型:音色（如 FunAudioLLM/CosyVoice2-0.5B:anna）；"
+                                      "OpenAI 直接填 alloy/nova 这类音色名"))
         form.addRow(tr("音色"), self.voice_edit)
         self.format_combo = ComboBox(self)
         self.format_combo.addItems(["wav", "pcm", "mp3"])
@@ -1353,6 +1455,9 @@ class _ModelEditDialog(QDialog):
         if is_speech:
             self.kind_combo.setCurrentIndex(0)
         self.kind_combo.setEnabled(not is_speech)
+        # 语音识别的"类型"只是标签(kind 不参与识别), 隐藏整行 + 给说明, 免得灰控件让人困惑
+        self._set_row_visible(self.layout(), self.kind_combo, not is_speech)
+        self.cap_hint.setVisible(is_speech)
         self._on_kind_changed(self.kind_combo.currentIndex())
         for widget in (self.voice_edit, self.format_combo, self.speed_spin):
             self._set_row_visible(self.layout(), widget, is_tts)
@@ -1379,17 +1484,24 @@ class _ModelEditDialog(QDialog):
             self.endpoint_edit.clear()
 
     def _collect(self):
+        cap = self.capability_combo.currentData() or "text"
+        endpoint = self.endpoint_edit.text().strip()
+        kind = "local" if self.kind_combo.currentIndex() == 1 else "cloud"
+        if cap == "speech":
+            # 类型对语音识别没有功能作用(kind 只是列表标签): 按地址自动判定,
+            # 本地 ASR 服务(localhost/局域网)显示成"本地", 其余显示"云端"
+            kind = "local" if _is_local_endpoint(endpoint) else "cloud"
         data = {
             "name": self.name_edit.text().strip(),
-            "capability": self.capability_combo.currentData() or "text",
-            "kind": ("local" if self.kind_combo.currentIndex() == 1 else "cloud"),
+            "capability": cap,
+            "kind": kind,
             "provider": self.provider_combo.currentData() or "custom",
-            "endpoint": self.endpoint_edit.text().strip(),
+            "endpoint": endpoint,
             "api_key": self.key_edit.text().strip(),
             "model": self.model_edit.text().strip(),
             "timeout_sec": self.timeout_spin.value(),
         }
-        if data["capability"] == "tts":
+        if cap == "tts":
             data["voice"] = self.voice_edit.text().strip()
             data["response_format"] = (self.format_combo.currentText() or "wav").strip().lower()
             data["speed"] = float(self.speed_spin.value())
@@ -1405,6 +1517,16 @@ class _ModelEditDialog(QDialog):
             return
         if not data["endpoint"]:
             InfoBar.warning(tr("请填 API 地址"), "", parent=self)
+            return
+        # 硅基流动的音色必须写成 "模型:音色"; 只填 diana 会 400 Invalid voice
+        if (data["capability"] == "tts"
+                and (data["provider"] or "") == "siliconflow"
+                and data.get("voice")
+                and ":" not in data["voice"]):
+            InfoBar.warning(
+                tr("音色格式不对"),
+                tr("硅基流动的音色要写成 模型:音色，例如 FunAudioLLM/CosyVoice2-0.5B:anna"),
+                parent=self, duration=8000)
             return
         for m in self.settings.ai_models():
             if m.get("name") == data["name"] and m is not self.entry:
@@ -1759,13 +1881,22 @@ class MainWindow(FluentWindow):
             value_map={"local": tr("本地模型"), "cloud": tr("云端识别")},
             icon=FluentIcon.ROBOT)
         grp.addSettingCard(backend_card)
-        grp.addSettingCard(ComboCard(
-            tr("识别语言"), tr("目前只支持中英，需要别的语言请自行更换模型"),
-            [tr("中英双语"), tr("中文"), tr("英文")],
-            lambda: s.get("general", "language"),
-            lambda v: s.set("general", "language", v),
-            value_map={"zh-en": tr("中英双语"), "zh": tr("中文"), "en": tr("英文")},
-            icon=FluentIcon.LANGUAGE))
+        # 语言: 本地由模型决定(只读说明)；云端是语言提示(ISO 码, 可留空=自动)
+        local_lang_card = SettingCard(
+            FluentIcon.LANGUAGE,
+            tr("模型语言"),
+            tr("中英双语（由当前模型决定；要别的语言请更换模型）"),
+            self.settings_page)
+        cloud_lang_card = LanguageHintCard(
+            tr("语言提示"),
+            tr("留空=自动判断；该值原样发给云端接口，只填 ISO 码"),
+            lambda: s.get("recognition", "cloud_language"),
+            lambda v: s.set("recognition", "cloud_language", v),
+            icon=FluentIcon.DICTIONARY)
+        grp.addSettingCard(local_lang_card)
+        grp.addSettingCard(cloud_lang_card)
+        self.local_lang_card = local_lang_card
+        self.cloud_lang_card = cloud_lang_card
 
         model_card = LineCard(
             tr("模型目录"), tr("默认 models/ 文件夹"),
@@ -1826,10 +1957,6 @@ class MainWindow(FluentWindow):
         self.cloud_model_card = cloud_model_card
         cloud_cards = [
             cloud_model_card,
-            LineCard(tr("语言提示(可空)"), tr("默认自动"),
-                     lambda: s.get("recognition", "cloud_language"),
-                     lambda v: s.set("recognition", "cloud_language", v),
-                     icon=FluentIcon.DICTIONARY),
             NumberCard(tr("云端超时(秒)"), "",
                        lambda: s.get("recognition", "cloud_timeout_sec"),
                        lambda v: s.set("recognition", "cloud_timeout_sec", int(v)), 5, 120, 5,
@@ -1854,6 +1981,8 @@ class MainWindow(FluentWindow):
         mic_card.hBoxLayout.addWidget(mic_refresh_btn, 0, Qt.AlignmentFlag.AlignRight)
 
         def _apply_backend(v):
+            local_lang_card.setVisible(v == "local")
+            cloud_lang_card.setVisible(v == "cloud")
             for card in local_cards:
                 card.setVisible(v == "local")
             for card in cloud_cards:
@@ -2620,6 +2749,13 @@ class MainWindow(FluentWindow):
             self._refresh_model_combos()
             InfoBar.success(tr("模型已更新"), new["name"], parent=self)
 
+    @staticmethod
+    def _capability_label(capability: str) -> str:
+        """模型用途的显示名(列表/卡片共用)。"""
+        return {"speech": tr("语音识别"),
+                "tts": tr("语音合成"),
+                "text": tr("文字对话")}.get(capability or "text", tr("文字对话"))
+
     def _rebuild_model_list(self):
         """AI 设置"""
         grp = self.ai_models_grp
@@ -2637,7 +2773,7 @@ class MainWindow(FluentWindow):
             except Exception:
                 pass
             tag = tr("云端") if kind == "cloud" else tr("本地")
-            purpose = tr("语音识别") if capability == "speech" else tr("文字对话")
+            purpose = self._capability_label(capability)
             detail = f"{purpose} · {tag} · {model}" + (f" · {host}" if host else "")
             card = ButtonCard(
                 name, detail, tr("编辑"),
@@ -2705,7 +2841,7 @@ class MainWindow(FluentWindow):
         except Exception:
             pass
         tag = tr("云端") if kind == "cloud" else tr("本地")
-        purpose = tr("语音识别") if capability == "speech" else tr("文字对话")
+        purpose = self._capability_label(capability)
         base = f"{purpose} · {tag} · {model}" + (f" · {host}" if host else "")
         card.titleLabel.setText(m.get("name", "?"))
         if state == "testing":
