@@ -94,7 +94,19 @@ class VRCSettingCardGroup(SettingCardGroup):
         """清空全部卡片。ExpandLayout 没有 removeWidget, addWidget 也不排布,
         旧卡片 deleteLater 后仍残留悬垂引用导致重排中断 -> 直接换新 QVBoxLayout。"""
         old = self.cardLayout
-        for w in list(getattr(old, "_ExpandLayout__widgets", [])):
+        # 关键: clear() 第二次之后 cardLayout 已经被换成 QVBoxLayout, 不再有
+        # _ExpandLayout__widgets —— 只认那个属性的话旧卡片不会被摘掉, 会在同一位置
+        # 叠一层旧文字("两层文字"的根因)。所以两种布局都要按 item 遍历收一遍。
+        victims = list(getattr(old, "_ExpandLayout__widgets", []))
+        try:
+            for i in range(old.count()):
+                item = old.itemAt(i)
+                w = item.widget() if item is not None else None
+                if w is not None:
+                    victims.append(w)
+        except Exception:
+            pass
+        for w in victims:
             try:
                 w.setParent(None)
             except Exception:
@@ -2756,12 +2768,18 @@ class MainWindow(FluentWindow):
                 "tts": tr("语音合成"),
                 "text": tr("文字对话")}.get(capability or "text", tr("文字对话"))
 
-    def _rebuild_model_list(self):
-        """AI 设置"""
+    def _rebuild_model_list(self, states=None):
+        """重建模型卡片。states: {idx: (state, msg)} 只在"测试中/测试完成"时传入。
+
+        为什么测试结果要重建卡片而不是改 label: 在已显示的 SettingCard 上改文字 +
+        换边框样式会让布局轻微位移, 滚动区背景透明导致旧文字擦不干净, 出现"两层文字"
+        的残影。整体重建时新卡片首帧就带最终文字/边框, 不会再留旧像素。
+        """
         grp = self.ai_models_grp
         grp.clear()
         cards = []
-        for m in self.settings.ai_models():
+        states = states or {}
+        for idx, m in enumerate(self.settings.ai_models()):
             name = m.get("name", "?")
             kind = m.get("kind", "cloud")
             capability = m.get("capability", "text")
@@ -2775,27 +2793,41 @@ class MainWindow(FluentWindow):
             tag = tr("云端") if kind == "cloud" else tr("本地")
             purpose = self._capability_label(capability)
             detail = f"{purpose} · {tag} · {model}" + (f" · {host}" if host else "")
+            state, msg = states.get(idx, ("", ""))
+            if state == "testing":
+                detail += " · " + tr("测试中...")
+            elif state == "ok":
+                detail += " · " + tr("连通") + (f" {msg}" if msg else "")
+            elif state == "fail":
+                detail += " · " + tr("有问题") + (f": {msg}" if msg else "")
             card = ButtonCard(
                 name, detail, tr("编辑"),
                 lambda _m=m: self._edit_model(_m),
                 icon=FluentIcon.CLOUD if kind == "cloud" else FluentIcon.APPLICATION)
             card.setObjectName("modelCard")
+            if state in ("ok", "fail"):
+                color = "#4ade80" if state == "ok" else "#f87171"
+                card.setStyleSheet(
+                    f"QFrame#modelCard{{border:2px solid {color};border-radius:8px;}}")
             grp.addSettingCard(card)
             cards.append(card)
         self._model_cards = cards
         self._ai_models_empty.setVisible(not cards)
         grp._force_relayout()
+        try:
+            self.ai_models_page.viewport().update()
+        except Exception:
+            pass
 
     def _test_all_models(self):
-        """一键测试: 后台线程逐个探活, 结果回主线程上色(绿=通过/红=有问题)。"""
+        """一键测试: 后台线程逐个探活, 结果回主线程重建卡片(绿=通过/红=有问题)。"""
         models = self.settings.ai_models()
         if not models:
             InfoBar.warning(tr("没有模型"), tr("先添加模型再测试"), parent=self)
             return
-        for idx in range(len(models)):
-            self._set_model_card_state(idx, "testing")
         self._test_all_btn.setEnabled(False)
         self._test_all_btn.setText(tr("测试中..."))
+        self._rebuild_model_list({i: ("testing", "") for i in range(len(models))})
 
         def _run_all():
             results = []
@@ -2810,51 +2842,32 @@ class MainWindow(FluentWindow):
         return self.controller.probe_model(m)
 
     def _on_test_done(self, results):
-        """主线程: 全部探活完成, 上色 + 汇总。"""
+        """主线程: 全部探活完成, 重建卡片上色 + 汇总提示(只保留一条 InfoBar)。"""
         ok_count = 0
+        states = {}
         for idx, ok, msg in results:
-            self._set_model_card_state(idx, "ok" if ok else "fail", msg)
+            states[idx] = ("ok" if ok else "fail", msg)
             ok_count += 1 if ok else 0
+        self._rebuild_model_list(states)
         btn = getattr(self, "_test_all_btn", None)
         if btn is not None:
             btn.setEnabled(True)
             btn.setText(tr("测试全部模型"))
+        # 连续点"测试全部模型"时, 上一条提示还在就会叠成多层文字, 先关掉
+        old = getattr(self, "_test_bar", None)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
         total = len(results)
         if ok_count == total:
-            InfoBar.success(tr("全部连通"), tr("所有模型测试通过"), parent=self)
+            self._test_bar = InfoBar.success(tr("全部连通"), tr("所有模型测试通过"),
+                                             parent=self, duration=3000)
         else:
-            InfoBar.error(tr("测试完成"),
-                          tr("{ok}/{total} 个模型连通", ok=ok_count, total=total),
-                          parent=self)
-
-    def _set_model_card_state(self, idx, state, msg=""):
-        """模型卡片状态: testing=默认 / ok=绿边绿字 / fail=红边红字。"""
-        card = self._model_cards[idx]
-        m = self.settings.ai_models()[idx]
-        kind = m.get("kind", "cloud")
-        capability = m.get("capability", "text")
-        model = m.get("model", "")
-        host = ""
-        try:
-            from urllib.parse import urlparse
-            host = urlparse(m.get("endpoint", "") or "").netloc
-        except Exception:
-            pass
-        tag = tr("云端") if kind == "cloud" else tr("本地")
-        purpose = self._capability_label(capability)
-        base = f"{purpose} · {tag} · {model}" + (f" · {host}" if host else "")
-        card.titleLabel.setText(m.get("name", "?"))
-        if state == "testing":
-            card.contentLabel.setText(base + " · " + tr("测试中..."))
-            card.setStyleSheet("")
-        elif state == "ok":
-            card.contentLabel.setText(base + " · " + tr("连通") + f" {msg}")
-            card.setStyleSheet(
-                "QFrame#modelCard{border:2px solid #4ade80;border-radius:8px;}")
-        else:
-            card.contentLabel.setText(base + " · " + tr("有问题") + f": {msg}")
-            card.setStyleSheet(
-                "QFrame#modelCard{border:2px solid #f87171;border-radius:8px;}")
+            self._test_bar = InfoBar.error(
+                tr("测试完成"), tr("{ok}/{total} 个模型连通", ok=ok_count, total=total),
+                parent=self, duration=5000)
 
     def _refresh_model_combos(self):
         """模型库变化后刷新所有引用它的下拉(识别/润色/翻译/TTS)与提醒横幅。"""
