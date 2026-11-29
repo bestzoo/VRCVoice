@@ -1473,7 +1473,8 @@ class _ModelEditDialog(QDialog):
         self.kind_combo.setEnabled(not is_speech)
         # 语音识别的"类型"只是标签(kind 不参与识别), 隐藏整行 + 给说明, 免得灰控件让人困惑
         self._set_row_visible(self.layout(), self.kind_combo, not is_speech)
-        self.cap_hint.setVisible(is_speech)
+        # 说明行跟着一起隐藏(QFormLayout 要按行隐藏, 否则只藏控件会留下空的"说明"标签行)
+        self._set_row_visible(self.layout(), self.cap_hint, is_speech)
         self._on_kind_changed(self.kind_combo.currentIndex())
         for widget in (self.voice_edit, self.format_combo, self.speed_spin):
             self._set_row_visible(self.layout(), widget, is_tts)
