@@ -259,6 +259,7 @@ class VROverlay:
             "recording": QColor(215, 215, 225),  # 白灰, 不刺眼
             "polish": QColor(245, 200, 107),     # 琥珀: AI 润色中
             "speak": QColor(125, 180, 245),      # 蓝: 语音朗读中
+            "toast": QColor(140, 200, 250),      # 蓝: 切换/提示
             "result": QColor(120, 200, 130),     # 绿: 已发送
             "error": QColor(235, 90, 90),
         }
@@ -267,6 +268,7 @@ class VROverlay:
             "recording": "● 识别中",
             "polish": "✦ AI 润色中",
             "speak": "♪ 朗读中",
+            "toast": "⇄ 已切换",
             "result": "✓ 已发送",
             "error": "● 出错",
         }

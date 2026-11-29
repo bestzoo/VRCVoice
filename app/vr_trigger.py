@@ -8,7 +8,56 @@ import time
 from .log import log
 
 
+class VRTogglePoller(threading.Thread):
+    """轮询"切换输出模式"动作: 按下沿触发一次(松开不动作), 带去抖。
+
+    与 VRTriggerPoller 分开: 说话是按住/松开语义, 切换是一次性动作, 混在一个线程里
+    会让 toggle 模式的状态机变复杂, 也会互相拖慢轮询。
+    """
+
+    def __init__(self, vr, on_toggle, interval: float = 0.12,
+                 debounce: float = 0.4, heartbeat_enabled=None):
+        super().__init__(daemon=True, name="vr-toggle")
+        self._vr = vr
+        self._on_toggle = on_toggle
+        self._interval = interval
+        self._debounce = debounce
+        self._stop_evt = threading.Event()
+        self._heartbeat_enabled = heartbeat_enabled or (lambda: False)
+        self._held = False
+        self._last_fire = 0.0
+
+    def run(self):
+        last_beat = 0.0
+        log("[vr-toggle] 切换动作轮询已启动(默认右摇杆按下)")
+        while not self._stop_evt.wait(self._interval):
+            d = getattr(self._vr, "last_poll", {})
+            try:
+                pressed = bool(self._vr.is_toggle_pressed())
+            except Exception as e:
+                log(f"[vr-toggle] 轮询异常: {e}")
+                pressed = False
+            now = time.time()
+            if pressed and not self._held and now - self._last_fire >= self._debounce:
+                self._last_fire = now
+                log(f"[vr-toggle] 切换输出模式 | bActive={d.get('bActive')} "
+                    f"err={d.get('err')}")
+                try:
+                    self._on_toggle()
+                except Exception as e:
+                    log(f"[vr-toggle] 回调异常: {e}")
+            self._held = pressed
+            if self._heartbeat_enabled() and now - last_beat >= 5.0:
+                last_beat = now
+                log(f"[vr-toggle] 心跳 pressed={pressed} err={d.get('err')}")
+
+    def stop(self):
+        self._stop_evt.set()
+
+
 class VRTriggerPoller(threading.Thread):
+    """轮询 HoldToTalk 动作: 按住 = 开始识别, 松开 = 延迟结束。"""
+
     def __init__(self, vr, on_start, on_stop, release_delay: float,
                  interval: float = 0.08, heartbeat_enabled=None,
                  toggle: bool = False, is_active=None):
@@ -118,3 +167,7 @@ class VRTriggerPoller(threading.Thread):
     def stop(self):
         self._stop_evt.set()
         self._cancel_pending()
+
+
+__all__ = ["VRTriggerPoller", "VRTogglePoller"]
+

@@ -36,7 +36,17 @@ class RecognitionController:
         self.on_finished = None          # (text: str)
         self.on_polish = None            # (polishing: bool, text: str) AI 润色中状态
         self.on_tts_state = None         # (speaking: bool, text: str) 语音朗读中状态
+        self.on_notify = None            # (text: str, kind: str) 切换/提示类弹窗(VR/桌面悬浮窗)
         self.on_message_logged = None    # (dict: ts/original/final/polished) 发送成功记录
+
+    def notify(self, text: str, kind: str = "info"):
+        """给用户一个非阻塞提示(切换输出模式等)。由 main.py 接到 VR 悬浮窗/桌面悬浮窗。"""
+        if not self.on_notify or not text:
+            return
+        try:
+            self.on_notify(text, kind)
+        except Exception as e:
+            log(f"[controller] 提示回调异常: {e}")
 
     def _on_tts_state(self, speaking: bool, text: str):
         """TTSEngine 的状态回调(在朗读线程里触发) -> 转给 GUI/悬浮窗, 失败不影响朗读。"""

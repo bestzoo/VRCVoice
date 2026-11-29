@@ -13,6 +13,7 @@
   ],
   "actions": [
     { "name": "/actions/default/in/HoldToTalk", "type": "boolean", "requirement": "optional" },
+    { "name": "/actions/default/in/ToggleOutput", "type": "boolean", "requirement": "optional" },
     { "name": "/actions/default/in/StickAxis", "type": "vector2", "requirement": "optional" }
   ],
   "action_sets": [
@@ -22,7 +23,8 @@
     {
       "language_tag": "zh_CN",
       "actions": [
-        { "name": "/actions/default/in/HoldToTalk", "string": "按住说话" }
+        { "name": "/actions/default/in/HoldToTalk", "string": "按住说话" },
+        { "name": "/actions/default/in/ToggleOutput", "string": "切换输出模式" }
       ],
       "action_sets": [
         { "name": "/actions/default", "string": "语音输入" }

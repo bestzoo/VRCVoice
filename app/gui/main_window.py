@@ -1921,6 +1921,28 @@ class MainWindow(FluentWindow):
             icon=FluentIcon.GAME))
         grp.addSettingCard(vr_action_card)
         vr_action_card.setVisible(s.get("trigger", "vr_enabled"))
+
+        # 切换"文字/语音输出": VR 默认右摇杆按下 + PC 快捷键(与说话触发同一套录制式设置)
+        vr_toggle_action_card = LineCard(
+            tr("VR 切换动作名"), tr("SteamVR 动作名称(文字/语音输出切换)"),
+            lambda: s.get("trigger", "vr_toggle_action"),
+            lambda v: s.set("trigger", "vr_toggle_action", v),
+            placeholder="ToggleOutput", icon=FluentIcon.CONNECT)
+        grp.addSettingCard(SwitchCard(
+            tr("VR 控制器切换输出"),
+            tr("默认按下右摇杆切换 文字/语音 输出; 可在 SteamVR 设置→控制器→绑定布局中改键"),
+            lambda: s.get("trigger", "vr_toggle_enabled"),
+            lambda v: (s.set("trigger", "vr_toggle_enabled", v),
+                       vr_toggle_action_card.setVisible(v)),
+            icon=FluentIcon.SPEAKERS))
+        grp.addSettingCard(vr_toggle_action_card)
+        vr_toggle_action_card.setVisible(bool(s.get("trigger", "vr_toggle_enabled")))
+        grp.addSettingCard(HotkeyCard(
+            tr("切换输出模式快捷键"),
+            tr("按一下切换 文字/语音 输出; 和说话快捷键一样点击后录制新键"),
+            lambda: s.get("trigger", "toggle_hotkey"),
+            lambda v: (s.set("trigger", "toggle_hotkey", v), self._hotkey_reload()),
+            icon=FluentIcon.EXPRESSIVE_INPUT_ENTRY))
         layout.addWidget(grp)
 
         grp = VRCSettingCardGroup(tr("输出设置"), self.settings_page)
@@ -2421,25 +2443,40 @@ class MainWindow(FluentWindow):
             InfoBar.error(tr("试听失败"), (err or "")[:200], parent=self, duration=8000)
 
     def _toggle_tts(self):
-        """首页"输出: 文字/语音"按钮: 互切输出模式(与设置页、托盘同步)。"""
+        """首页"输出: 文字/语音"按钮(兼容旧调用)。"""
+        self.toggle_output_mode()
+
+    def toggle_output_mode(self):
+        """切换 文字/语音 输出 —— 首页按钮、托盘、VR 右摇杆、PC 快捷键共用这一条路径。"""
+        self.apply_output_mode(not bool(self.settings.get("tts", "enabled")))
+
+    def apply_output_mode(self, enabled: bool, announce: bool = True) -> bool:
+        """把输出模式设为 enabled。返回是否生效(托盘勾选失败时用它回滚)。
+
+        announce=True 时: 弹 InfoBar(桌面) + controller.notify(VR/桌面悬浮窗)。
+        """
         s = self.settings
-        want = not bool(s.get("tts", "enabled"))
-        if want:
+        if enabled:
             ok, tip = self.controller.tts_config_ready()
             if not ok:
-                InfoBar.warning(tr("语音输出未启用"), tip, parent=self, duration=8000)
-                return
-        s.set("tts", "enabled", want)
+                if announce:
+                    InfoBar.warning(tr("语音输出未启用"), tip, parent=self, duration=8000)
+                    self.controller.notify(tr("语音输出未启用"), "warning")
+                return False
+        s.set("tts", "enabled", bool(enabled))
         try:
             sw = self.tts_enable_card.switch
             sw.blockSignals(True)
-            sw.setChecked(want)
+            sw.setChecked(bool(enabled))
             sw.blockSignals(False)
         except Exception:
             pass
         self._update_tts_state()
-        InfoBar.success(tr("已切换到语音输出") if want else tr("已切换到文字输出"),
-                        "", parent=self, duration=2000)
+        if announce:
+            msg = tr("已切换到语音输出") if enabled else tr("已切换到文字输出")
+            InfoBar.success(msg, "", parent=self, duration=2500)
+            self.controller.notify(msg)
+        return True
 
     def _update_tts_state(self):
         """刷新 TTS 页横幅、设备路由提醒、首页输出模式按钮。"""

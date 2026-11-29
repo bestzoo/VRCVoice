@@ -14,6 +14,7 @@ class _DesktopBridge(QObject):
     recording = Signal(str)
     result = Signal(str, bool, int)
     polishing = Signal(str)
+    notice = Signal(str, int)
     reset = Signal()
 
 
@@ -27,6 +28,7 @@ class DesktopOverlay(QWidget):
         self._bridge.recording.connect(self._on_recording)
         self._bridge.result.connect(self._on_result)
         self._bridge.polishing.connect(self._on_polishing)
+        self._bridge.notice.connect(self._on_notice)
         self._bridge.reset.connect(self._on_reset)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -169,6 +171,21 @@ class DesktopOverlay(QWidget):
         else:
             tag = "已复制" if (self._settings and self._settings.get("output", "mode") == "keyboard") else "已发送"
             self._show_text_grow(f"✓ {tag}: {text.strip()}", "#f0f0f4", 20)
+        self.show()
+        self.raise_()
+        self._hide_timer.start(duration)
+
+    def show_notice(self, text: str, duration: int = 2500):
+        """线程安全: 中性提示(如"已切换到语音输出"), 不加"已发送/已复制"前缀。"""
+        self._bridge.notice.emit(text, duration)
+
+    def _on_notice(self, text: str, duration: int = 2500):
+        """主线程执行。"""
+        self._success = False
+        self._hide_timer.stop()
+        self._pulse_timer.stop()
+        self._opacity.setOpacity(1.0)
+        self._show_text_grow(text, "#8ec5ff", 20)
         self.show()
         self.raise_()
         self._hide_timer.start(duration)

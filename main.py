@@ -38,7 +38,7 @@ from app.i18n import tr, L
 import qfluentwidgets
 from qfluentwidgets import FluentIcon
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 
 
 def _make_tray_icon() -> QIcon:
@@ -147,21 +147,16 @@ class TrayIcon:
             QSystemTrayIcon.MessageIcon.Information, 1500)
 
     def _toggle_tts(self, checked: bool):
-        """托盘切换语音输出(与设置页、首页按钮同步)。"""
-        if checked:
-            ok, tip = self.controller.tts_config_ready()
-            if not ok:
-                self._tts_action.setChecked(False)
-                self.tray.showMessage(
-                    tr("语音输出未启用"), tip,
-                    QSystemTrayIcon.MessageIcon.Warning, 5000)
-                return
-        self.settings.set("tts", "enabled", bool(checked))
-        self.settings.save()
+        """托盘切换语音输出: 统一走 MainWindow.apply_output_mode(与 VR/热键同一路径)。"""
+        ok = False
         try:
-            self.window.sync_tts_from_settings()
-        except Exception:
-            pass
+            ok = bool(self.window.apply_output_mode(bool(checked)))
+        except Exception as e:
+            print(f"[tray] 切换输出模式失败: {e}")
+        if not ok:
+            # 失败(如 TTS 没配好): 勾选状态回滚到真实值, 不留下"看着开了其实没开"
+            self._tts_action.setChecked(bool(self.settings.get("tts", "enabled")))
+            return
         self.tray.showMessage(
             tr("语音输出"), tr("已开启") if checked else tr("已关闭"),
             QSystemTrayIcon.MessageIcon.Information, 1500)
@@ -281,7 +276,21 @@ def main():
     threading.Thread(target=_preload_asr, daemon=True).start()
 
     # 热键监听(PC), 设置里改键后即时重建, 无需重启
-    hotkey_holder = {"listener": None}
+    hotkey_holder = {"listener": None, "toggle": None}
+
+    # 切换输出模式的信号桥: VR 轮询线程 / pynput 热键线程都不能直接碰 Qt 控件
+    from PySide6.QtCore import QObject, Signal
+
+    class _ToggleBridge(QObject):
+        sig = Signal()
+
+    toggle_bridge = _ToggleBridge()
+
+    def _emit_toggle():
+        try:
+            toggle_bridge.sig.emit()
+        except Exception as e:
+            log(f"[toggle] 信号发送失败: {e}")
 
     def rebuild_hotkey():
         # 只更新参数, 不重启 listener: pynput stop() 异步, 快速重建会新旧双 hook
@@ -292,27 +301,49 @@ def main():
             if h is not None:
                 h.stop()
                 hotkey_holder["listener"] = None
+        else:
+            try:
+                if h is None:
+                    h = HotkeyListener(
+                        key, settings.get("trigger", "mode"),
+                        on_start=controller.start, on_stop=controller.stop,
+                        on_is_recording=lambda: controller.is_recording,
+                        release_delay=settings.get("trigger", "release_delay"))
+                    h.start()
+                else:
+                    h.update(key, settings.get("trigger", "mode"),
+                             settings.get("trigger", "release_delay"))
+                hotkey_holder["listener"] = h
+                log(f"[hotkey] 热键已更新: {key}")
+            except Exception as e:
+                log(f"[hotkey] 热键启动失败: {e}")
+
+        # 切换"文字/语音输出"的 PC 快捷键: press 模式(按一下切换一次)
+        tkey = settings.get("trigger", "toggle_hotkey")
+        t = hotkey_holder["toggle"]
+        if not tkey:
+            if t is not None:
+                t.stop()
+                hotkey_holder["toggle"] = None
             return
         try:
-            if h is None:
-                h = HotkeyListener(
-                    key, settings.get("trigger", "mode"),
-                    on_start=controller.start, on_stop=controller.stop,
-                    on_is_recording=lambda: controller.is_recording,
-                    release_delay=settings.get("trigger", "release_delay"))
-                h.start()
+            if t is None:
+                t = HotkeyListener(tkey, "press", on_start=None, on_stop=None,
+                                   on_action=_emit_toggle)
+                t.start()
             else:
-                h.update(key, settings.get("trigger", "mode"),
-                         settings.get("trigger", "release_delay"))
-            hotkey_holder["listener"] = h
-            log(f"[hotkey] 热键已更新: {key}")
+                t.update(tkey, "press")
+            hotkey_holder["toggle"] = t
+            log(f"[hotkey] 切换输出模式热键: {tkey}")
         except Exception as e:
-            log(f"[hotkey] 热键启动失败: {e}")
+            log(f"[hotkey] 切换热键启动失败: {e}")
 
     rebuild_hotkey()
 
     window = MainWindow(settings, controller, on_hotkey_changed=rebuild_hotkey)
     window.tray_visible = bool(settings.get("general", "tray_enabled"))
+    # VR 按键 / PC 快捷键 → 主线程切换输出模式(弹窗提示由 apply_output_mode 统一发)
+    toggle_bridge.sig.connect(window.toggle_output_mode)
 
     # 桌面悬浮窗: 识别状态提醒(键盘模式没有 VRChat 正在输入提示, 靠它)
     desktop_ov = None
@@ -371,14 +402,40 @@ def main():
     # VR 适配: 控制器触发(HoldToTalk) + 状态悬浮窗
     # 不会自动启动 SteamVR; 若启动时 SteamVR 未运行, 后台每 5 秒检测一次,
     # 检测到运行后自动初始化 VR(不需要重启应用)
-    vr_state = {"vr": None, "overlay": None, "poller": None, "hide_timer": None, "last_result_ts": 0.0}
+    vr_state = {"vr": None, "overlay": None, "poller": None, "toggle_poller": None,
+                "hide_timer": None, "last_result_ts": 0.0}
+
+    def _notify(text, kind="info"):
+        """切换输出模式等一次性提示: VR 悬浮窗 toast + 桌面悬浮窗(不阻塞)。"""
+        ov = vr_state.get("overlay")
+        if ov is not None and ov.ok:
+            try:
+                ov.update("toast", text)
+                old = vr_state.get("hide_timer")
+                if old is not None:
+                    old.stop()
+                t = QTimer()
+                t.setSingleShot(True)
+                t.timeout.connect(ov.hide)
+                t.start(3000)
+                vr_state["hide_timer"] = t
+            except Exception as e:
+                log(f"[notify] VR 提示失败: {e}")
+        if desktop_ov is not None:
+            try:
+                desktop_ov.show_notice(text)
+            except Exception as e:
+                log(f"[notify] 桌面提示失败: {e}")
+
+    controller.on_notify = _notify
+
     vr_wanted = settings.get("trigger", "vr_enabled") or settings.get("vr_overlay", "enabled")
     if vr_wanted:
         import subprocess
         from PySide6.QtCore import QObject, QTimer, Signal
         from app.vr_input import VRInput
         from app.vr_overlay import VROverlay
-        from app.vr_trigger import VRTriggerPoller
+        from app.vr_trigger import VRTogglePoller, VRTriggerPoller
 
         class OverlayBridge(QObject):
             sig = Signal(str, str)  # state, text
@@ -484,7 +541,8 @@ def main():
             if vr_state["vr"] is not None and getattr(vr_state["vr"], "_ready", False):
                 return
             vr = VRInput()
-            if not vr.init(settings.get("trigger", "vr_action")):
+            if not vr.init(settings.get("trigger", "vr_action"),
+                           settings.get("trigger", "vr_toggle_action")):
                 log(f"[vr] OpenVR 初始化失败: {getattr(vr, '_last_error', '?')}")
                 return
             vr_state["vr"] = vr
@@ -519,6 +577,13 @@ def main():
                 mode_txt = "按一下切换" if settings.get("trigger", "mode") == "toggle" else "按住说话"
                 log(f"[vr] VR 触发轮询已启动(模式={mode_txt}, 松开延迟 "
                     f"{settings.get('trigger', 'release_delay')}s)")
+            if settings.get("trigger", "vr_toggle_enabled"):
+                tp = VRTogglePoller(
+                    vr, _emit_toggle,
+                    heartbeat_enabled=lambda: bool(settings.get("debug", "show_heartbeat_log")))
+                tp.start()
+                vr_state["toggle_poller"] = tp
+                log("[vr] 切换输出模式轮询已启动(默认右摇杆按下切换)")
 
         _steamvr_warned = [False]
         _steamvr_checking = [False]  # 防重入(后台查询未完成时跳过本轮)
@@ -564,6 +629,12 @@ def main():
                     except Exception:
                         pass
                     vr_state["poller"] = None
+                if vr_state["toggle_poller"]:
+                    try:
+                        vr_state["toggle_poller"].stop()
+                    except Exception:
+                        pass
+                    vr_state["toggle_poller"] = None
                 if vr_state["overlay"]:
                     try:
                         vr_state["overlay"].destroy()
@@ -601,12 +672,16 @@ def main():
 
     if hotkey_holder["listener"]:
         hotkey_holder["listener"].stop()
+    if hotkey_holder.get("toggle"):
+        hotkey_holder["toggle"].stop()
     try:
         controller.tts.shutdown()
     except Exception:
         pass
     if vr_state["poller"]:
         vr_state["poller"].stop()
+    if vr_state["toggle_poller"]:
+        vr_state["toggle_poller"].stop()
     if vr_state["overlay"]:
         vr_state["overlay"].destroy()
     if vr_state["vr"]:

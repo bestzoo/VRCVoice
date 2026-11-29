@@ -76,6 +76,7 @@ class VRInput:
         self._input = None
         self._action_set = 0
         self._action = 0
+        self._toggle_action = 0
         self._ready = False
         self._active_set = None   # 缓存 VRActiveActionSet_t, 避免每帧重建
         self._last_error = ""
@@ -85,6 +86,7 @@ class VRInput:
                           "mask": "-", "maskL": "-", "maskR": "-",
                           "hand": "-", "controllers": "-", "err": None}
         self._last_hold = False  # 上次轮询结果(锁忙时保持, 防误判松开)
+        self._last_toggle = False  # 切换动作上次状态(边沿检测用)
         self._last_poll_ts = 0.0  # 最近一次成功轮询时间(看门狗检测 IPC 挂起用)
 
     def available(self) -> bool:
@@ -95,7 +97,8 @@ class VRInput:
         except Exception:
             return False
 
-    def init(self, action_name: str = "HoldToTalk") -> bool:
+    def init(self, action_name: str = "HoldToTalk",
+             toggle_action: str = "ToggleOutput") -> bool:
         """初始化 OpenVR + 加载 action manifest。失败时返回 False。"""
         try:
             import openvr
@@ -105,6 +108,8 @@ class VRInput:
             self._action_set = self._input.getActionSetHandle("/actions/default")
             self._action = self._input.getActionHandle(
                 f"/actions/default/in/{action_name}")
+            self._toggle_action = self._input.getActionHandle(
+                f"/actions/default/in/{toggle_action}")
             # 必须传 ctypes 数组(openvr 对 Python list 会创建空 action set 丢弃内容!)
             self._active_sets = (openvr.VRActiveActionSet_t * 1)()
             self._active_sets[0].ulActionSet = self._action_set
@@ -113,7 +118,8 @@ class VRInput:
             oculus_binding = os.path.join(RESOURCES_DIR, "bindings_oculus.json")
             log(f"[vr] Oculus binding: {oculus_binding} "
                 f"sha256={_file_sha256(oculus_binding)[:12]}")
-            log(f"[vr] Action handles: set={self._action_set} HoldToTalk={self._action}")
+            log(f"[vr] Action handles: set={self._action_set} "
+                f"{action_name}={self._action} {toggle_action}={self._toggle_action}")
             self._log_runtime_diagnostics(system, openvr)
             self._ready = True
             return True
@@ -191,6 +197,26 @@ class VRInput:
         except Exception as e:
             self.last_poll.update(err=str(e))
             return self._last_hold
+        finally:
+            OPENVR_LOCK.release()
+
+    def is_toggle_pressed(self) -> bool:
+        """轮询"切换输出模式"动作(默认右摇杆按下)。语义与说话动作一致:
+        只认 SteamVR Input 绑定(bActive && bState); 拿不到锁时保持上次状态,
+        避免把"按下"误判成"松开"造成一次切换变两次。"""
+        if not self._ready or self._input is None or not self._toggle_action:
+            return False
+        if not OPENVR_LOCK.acquire(timeout=0.03):
+            return self._last_toggle
+        try:
+            self._input.updateActionState(self._active_sets)
+            data = self._input.getDigitalActionData(self._toggle_action, 0)
+            self._last_poll_ts = time.time()
+            self._last_toggle = bool(data.bActive and data.bState)
+            return self._last_toggle
+        except Exception as e:
+            self.last_poll.update(err=f"toggle: {e}")
+            return self._last_toggle
         finally:
             OPENVR_LOCK.release()
 

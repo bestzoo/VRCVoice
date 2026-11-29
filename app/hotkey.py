@@ -77,16 +77,18 @@ def parse_key(name: str):
 class HotkeyListener:
     def __init__(self, key_name: str, mode: str,
                  on_start, on_stop, on_toggle=None, release_delay: float = 0.0,
-                 on_is_recording=None):
+                 on_is_recording=None, on_action=None):
         """on_is_recording: 可选回调返回当前是否正在录音。
         toggle 模式用它自愈状态漂移(静音自动停止/VR 停止不经过 toggle
-        翻转, 会导致按热键翻到"停止"而看似无反应)。"""
+        翻转, 会导致按热键翻到"停止"而看似无反应)。
+        mode="press" 时只触发 on_action(单次动作, 如切换输出模式), 不使用 hold/toggle 语义。"""
         self.key_name = key_name
         self.mode = mode
         self.on_start = on_start
         self.on_stop = on_stop
         self.on_toggle = on_toggle
         self.on_is_recording = on_is_recording
+        self.on_action = on_action
         self.release_delay = max(0.0, float(release_delay))
         self._listener = None
         self._pressed = False
@@ -96,6 +98,7 @@ class HotkeyListener:
         self._stop_timer = None
         self._last_flip = 0.0
         self._last_start = 0.0
+        self._last_action = 0.0
         self._down = set()  # 当前处于按下状态的键名, 用于识别键盘 repeat
 
     def update(self, key_name=None, mode=None, release_delay=None):
@@ -168,6 +171,15 @@ class HotkeyListener:
         else:
             self._trigger_stop()
 
+    def _fire_action(self):
+        """单次动作(press 模式): 去抖后调 on_action。"""
+        now = time.time()
+        if now - self._last_action < 0.3:
+            return
+        self._last_action = now
+        if self.on_action:
+            threading.Thread(target=self.on_action, daemon=True).start()
+
     def _toggle_flip(self):
         """toggle 模式: 以实际录音状态为准决定开/停, 不盲翻标志位。
         修复: 静音自动停止/VR 停止不经 toggle 翻转导致状态漂移 →
@@ -222,6 +234,8 @@ class HotkeyListener:
             if all(k in self._held for k in self._target):
                 if self.mode == "hold":
                     self._trigger_start()
+                elif self.mode == "press":
+                    self._fire_action()
                 else:
                     self._toggle_flip()
         else:
@@ -229,6 +243,8 @@ class HotkeyListener:
                 return
             if self.mode == "hold":
                 self._trigger_start()
+            elif self.mode == "press":
+                self._fire_action()
             else:
                 self._toggle_flip()
 

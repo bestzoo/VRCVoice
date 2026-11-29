@@ -11,6 +11,15 @@
           },
           "mode": "button",
           "path": "/user/hand/left/input/thumbstick/click"
+        },
+        {
+          "inputs": {
+            "click": {
+              "output": "/actions/default/in/ToggleOutput"
+            }
+          },
+          "mode": "button",
+          "path": "/user/hand/right/input/thumbstick/click"
         }
       ]
     }

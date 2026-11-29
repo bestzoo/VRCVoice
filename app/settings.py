@@ -65,6 +65,9 @@ DEFAULTS = {
         "release_delay": 0.4,       # 松开后延迟结束识别(秒), 避免句尾语气词被截掉
         "vr_enabled": True,           # VR 控制器触发开关
         "vr_action": "HoldToTalk",    # SteamVR action 名称(可在 SteamVR 绑定界面改键)
+        "vr_toggle_enabled": True,    # VR 控制器切换"文字/语音输出"开关
+        "vr_toggle_action": "ToggleOutput",  # 切换动作名, 默认右摇杆按下
+        "toggle_hotkey": "f9",        # PC 快捷键: 切换文字/语音输出(空=禁用)
     },
     "output": {
         "mode": "osc",                # osc / keyboard(双发已废弃)
@@ -123,7 +126,6 @@ DEFAULTS = {
         "max_chars": 300,             # 单次朗读字符上限(按字符计费, 超长截断)
         "stop_on_trigger": True,      # 再次触发(按住说话)时打断朗读
         "fallback": "sapi",           # 合成失败: sapi=回退系统语音 / none=只显示文字
-        "toggle_hotkey": "",          # 预留: 键盘/VR 切换语音输出的按键(当前未启用)
     },
     "vr_overlay": {
         "enabled": True,
