@@ -1,8 +1,10 @@
 ﻿# VRCVoice 分发版打包脚本
-# 用法: powershell -ExecutionPolicy Bypass -File build_dist.ps1 [-Version 0.9.2]
-# 产出: dist\VRCVoice_v<版本>.zip (不含个人配置/日志/锁文件)
+# 用法: powershell -ExecutionPolicy Bypass -File build_dist.ps1 [-Version 0.9.2] [-OutDir dist]
+# 产出: <OutDir>\VRCVoice_v<版本>.zip (不含个人配置/日志/锁文件)
+# -OutDir: 旧版 exe 还开着、dist 被占用时, 换一个输出目录打包
 param(
-    [string]$Version
+    [string]$Version,
+    [string]$OutDir = "dist"
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,11 +39,12 @@ foreach ($name in $requiredModels) {
 }
 
 Write-Host "==> 2/4 PyInstaller 打包"
-& $pyinstaller --clean --noconfirm VRCVoice.spec
+$outRoot = Join-Path $root $OutDir
+& $pyinstaller --clean --noconfirm --distpath $outRoot --workpath (Join-Path $root "build") VRCVoice.spec
 if ($LASTEXITCODE -ne 0) { throw "打包失败" }
 
 Write-Host "==> 2.5/4 瘦身: 清理未使用的 Qt 模块/插件/翻译(体积优化)"
-$dst = Join-Path $root "dist\VRCVoice"
+$dst = Join-Path $outRoot "VRCVoice"
 $qtDir = Join-Path $dst "_internal\PySide6"
 $qtTrim = @(
     "opengl32sw.dll",          # 软件 OpenGL 渲染(项目不用 OpenGL)
@@ -96,7 +99,7 @@ foreach ($p in @("plugins\platforms\qdirect2d.dll", "plugins\generic\qtuiotouchp
 }
 
 Write-Host "==> 3/4 装配资源、模型和文档"
-$dst = Join-Path $root "dist\VRCVoice"
+$dst = Join-Path $outRoot "VRCVoice"
 if (-not (Test-Path -LiteralPath $dst -PathType Container)) {
     throw "PyInstaller 未生成预期目录: $dst"
 }
@@ -133,7 +136,7 @@ foreach ($privateFile in @("config.json", "chatlog.json", "vrcvoice.log", "vrcvo
 }
 
 Write-Host "==> 4/4 压缩分发版"
-$zip = Join-Path $root "dist\VRCVoice_v$Version.zip"
+$zip = Join-Path $outRoot "VRCVoice_v$Version.zip"
 Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 Compress-Archive -LiteralPath $dst -DestinationPath $zip -CompressionLevel Optimal
 $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
